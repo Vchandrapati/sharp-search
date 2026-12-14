@@ -61,6 +61,9 @@ BLOCKS = {
 }
 # The most text in a table cell for its row to be one line. A table that lays out a page has cells with more.
 CELL = 1000
+# Stands for one level of list indentation until text_of has stripped each line.
+INDENT = "\x00"
+MAX_ALT = 200
 
 # React's streaming SSR moves late content into place with $RC(boundary, content) and
 # $RS(segment, placeholder).
@@ -81,6 +84,14 @@ def shown(node):
             and node.get("hidden") is None and node.get("aria-hidden") != "true" and not HIDDEN_STYLE.search(node.get("style") or ""))
 
 
+class Out(list):
+    """The rendered pieces of a page, and the tables whose header row has been written."""
+
+    def __init__(self, tables=None):
+        super().__init__()
+        self.tables = set() if tables is None else tables
+
+
 def render(node, base, out):
     if not shown(node):
         return
@@ -91,18 +102,42 @@ def render(node, base, out):
     if tag == "pre":
         out.append("\n\n```\n" + node.text_content().strip("\n") + "\n```\n\n")
         return
+    if tag == "code":
+        code = inline(node.text_content()).strip()
+        if code:
+            fence = "``" if "`" in code else "`"
+            out.append(f"{fence}{code}{fence}")
+        return
+    if tag == "math" and (tex := math_tex(node)):
+        out.append(f"\n\n$${tex}$$\n\n" if node.get("display") == "block" else f"${tex}$")
+        return
+    if tag == "img":
+        alt = inline(node.get("alt")).strip()
+        if alt and len(alt) <= MAX_ALT:
+            out.append(alt if any(True for _ in node.iterancestors("a")) else f"[Image: {alt}]")
+        return
+    # Cloudflare hides email addresses from scrapers, but readers see them.
+    if node.get("data-cfemail"):
+        out.append(cf_email(node.get("data-cfemail")) or "")
+        return
     if tag == "tr" and (row := cells(node, base)) is not None:
         if any(row):
-            out.append("\n| " + " | ".join(row))
+            out.append("\n| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |")
+            table = next(node.iterancestors("table"), None)
+            if table is not None and table not in out.tables:
+                out.tables.add(table)
+                out.append("\n|" + " --- |" * len(row))
         return
+    if tag == "li":
+        render_item(node, base, out)
+        return
+    nested_list = tag in ("ul", "ol") and any(True for _ in node.iterancestors("li"))
     if tag == "br":
         out.append("\n")
-    elif tag in BLOCKS:
+    elif tag in BLOCKS and not nested_list:
         out.append("\n\n")
     elif tag in HEADINGS:
         out.append("\n\n" + "#" * int(tag[1]) + " ")
-    elif tag == "li":
-        out.append("\n- ")
 
     start = len(out)
     out.append(inline(node.text))
@@ -112,11 +147,56 @@ def render(node, base, out):
     if tag == "a":
         href = resolve(base, node.get("href") or "")
         label = "".join(out[start:]).strip()
-        if label and href and href.startswith(("http://", "https://")) and urldefrag(href)[0] != urldefrag(base)[0] and len(href) <= MAX_ADDRESS:
+        if href and "/cdn-cgi/l/email-protection" in href:
+            out[start:] = [cf_email(urldefrag(href)[1]) or label]
+        elif label and href and href.startswith(("http://", "https://")) and urldefrag(href)[0] != urldefrag(base)[0] and len(href) <= MAX_ADDRESS:
             out[start:] = [f"[{label}]({href})"]
 
-    if tag in BLOCKS or tag in HEADINGS:
+    if (tag in BLOCKS and not nested_list) or tag in HEADINGS:
         out.append("\n\n")
+
+
+def render_item(node, base, out):
+    """A list item on one line with its marker, numbered in an ordered list and indented when nested. An empty item is left out."""
+    inner = Out(out.tables)
+    inner.append(inline(node.text))
+    for child in node:
+        render(child, base, inner)
+        inner.append(inline(child.tail))
+    content = "".join(inner).strip(" \t\r\n" + INDENT)
+    # Some pages write their own bullet into each item.
+    content = re.sub(r"^[•◦▪▫‣∙·–—]\s*", "", content)
+    if not content:
+        return
+    parent = node.getparent()
+    marker = "-"
+    if parent is not None and parent.tag == "ol":
+        try:
+            first = int(parent.get("start") or 1)
+        except ValueError:
+            first = 1
+        marker = f"{first + sum(1 for sibling in node.itersiblings('li', preceding=True) if shown(sibling))}."
+    depth = max(0, sum(1 for _ in node.iterancestors("ul", "ol")) - 1)
+    out.append("\n" + INDENT * depth + marker + " " + content)
+
+
+def math_tex(node):
+    """The LaTeX of a MathML formula, from its alttext or its TeX annotation."""
+    tex = node.get("alttext")
+    if not tex:
+        annotation = next((item for item in node.iter("annotation") if "tex" in (item.get("encoding") or "")), None)
+        tex = annotation.text if annotation is not None else ""
+    return inline(tex).strip()
+
+
+def cf_email(encoded):
+    """Decodes an address hidden by Cloudflare: hex bytes, each XORed with the first."""
+    try:
+        data = bytes.fromhex(encoded or "")
+        address = bytes(byte ^ data[0] for byte in data[1:]).decode()
+    except (ValueError, IndexError, UnicodeDecodeError):
+        return None
+    return address if re.fullmatch(r"[^@\s]+@[^@\s]+", address) else None
 
 
 def cells(row, base):
@@ -178,15 +258,21 @@ def place_streamed(roots):
 
 
 def text_of(nodes, base):
-    out = []
+    out = Out()
     for node in nodes:
         render(node, base, out)
     lines, code = [], False
     for line in "".join(out).split("\n"):
         if line.strip() == "```":
             line, code = "```", not code
-        lines.append(line.rstrip() if code else line.strip())
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        lines.append(line.rstrip() if code else line.strip().replace(INDENT, "  "))
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    # Sites often repeat a block for another screen size, such as sign-in links for mobile and desktop.
+    blocks = []
+    for block in text.split("\n\n"):
+        if not blocks or block != blocks[-1] or block.startswith("```"):
+            blocks.append(block)
+    return "\n\n".join(blocks)
 
 
 def page_text(body, base, charset):
