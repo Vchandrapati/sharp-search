@@ -423,8 +423,7 @@ class Sources(unittest.TestCase):
             return {"url": address, "title": "Post", "text": "Saved text"}
 
         snapshot = {"archived_snapshots": {"closest": {"available": True, "status": "200", "timestamp": "20260314093000", "url": "x"}}}
-        with mock.patch.object(fetch, "fetch", fetcher), mock.patch.object(sources, "get_json", lambda address, deadline=None: snapshot), \
-                mock.patch.dict(sources.os.environ, {}, clear=True):
+        with mock.patch.object(fetch, "fetch", fetcher), mock.patch.object(sources, "get_json", lambda address, deadline=None: snapshot):
             page = sources.read("https://blog.example/post")
         self.assertEqual((page["url"], page["text"]), ("https://blog.example/post", "Saved text"))
         self.assertIn("the Internet Archive's copy from 14 March 2026", page["note"])
@@ -432,30 +431,11 @@ class Sources(unittest.TestCase):
                 self.assertRaisesRegex(fetch.Unreadable, "blocked by a bot check"):
             sources.read("https://blog.example/post")
 
-    def test_exa_is_used_only_with_a_key(self):
-        sent = []
-
-        def load(session, deadline, method, address, data=None, headers=None):
-            sent.append((method, address, json.loads(data), headers["x-api-key"]))
-            return address, "application/json", "utf-8", json.dumps({"results": [{"url": "https://blog.example/post", "title": "Post", "text": " From Exa "}]}).encode(), False
-
-        refused = mock.Mock(side_effect=fetch.Unreadable("could not load the page: HTTP 403"))
-        with mock.patch.object(fetch, "fetch", refused), mock.patch.object(fetch, "load", load), mock.patch.object(sources, "wayback") as wayback, \
-                mock.patch.dict(sources.os.environ, {"EXA_API_KEY": "k"}):
-            page = sources.read("https://blog.example/post")
-        self.assertEqual(sent, [("POST", "https://api.exa.ai/contents", {"urls": ["https://blog.example/post"], "text": True}, "k")])
-        self.assertEqual(page["text"], "From Exa")
-        self.assertIn("Exa's stored copy", page["note"])
-        wayback.assert_not_called()
-        with mock.patch.dict(sources.os.environ, {}, clear=True):
-            self.assertIsNone(sources.exa("https://blog.example/post", "refused"))
-
     def test_stored_copy_beats_a_papers_record(self):
         record = {"url": "https://publisher.example/doi/10.1000/x", "title": "A Paper", "text": "record", "record": True, "note": "record"}
         copy = {"url": "https://publisher.example/doi/10.1000/x", "title": "A Paper", "text": "whole page", "note": "archive"}
         refused = mock.Mock(side_effect=fetch.Unreadable("could not load the page: HTTP 403"))
-        with mock.patch.object(fetch, "fetch", refused), mock.patch.object(sources, "paper", lambda address, refusal: record), \
-                mock.patch.object(sources, "exa", lambda address, refusal: None):
+        with mock.patch.object(fetch, "fetch", refused), mock.patch.object(sources, "paper", lambda address, refusal: record):
             with mock.patch.object(sources, "wayback", lambda address, refusal: copy):
                 self.assertEqual(sources.read(record["url"])["text"], "whole page")
             with mock.patch.object(sources, "wayback", lambda address, refusal: None):

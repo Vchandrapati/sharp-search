@@ -3,17 +3,13 @@
 read() is what the fetch tool calls. Before fetching, it reads Stack Exchange questions through the
 Stack Exchange API, and an arXiv PDF from arXiv's HTML version. When a fetch is refused and the page
 is a paper with a DOI, it reads the full text from Europe PMC or a free copy that OpenAlex lists.
-Then, for any refused page, it reads a stored copy: from Exa when EXA_API_KEY is set, or from the
-Internet Archive. A paper with none of these gets its record and abstract. Every request still goes
-through fetch.load, so the same public-address checks apply.
-
-Optional environment variables: EXA_API_KEY, OPENALEX_API_KEY, STACKEXCHANGE_KEY.
+Then, for any refused page, it reads the Internet Archive's stored copy. A paper with none of these gets its record and abstract. Every request still goes
+through fetch.load, so the same public-address checks apply. No API needs a key.
 """
 
 import datetime
 import difflib
 import json
-import os
 import re
 import time
 import threading
@@ -81,13 +77,12 @@ def read(address):
     if page and not page.get("record"):
         return page
     # A stored copy of the whole page beats a paper's record.
-    for stored in (exa, wayback):
-        try:
-            copy = stored(address, refusal)
-        except fetch.Unreadable:
-            copy = None
-        if copy:
-            return copy
+    try:
+        copy = wayback(address, refusal)
+    except fetch.Unreadable:
+        copy = None
+    if copy:
+        return copy
     if page:
         return page
     raise refusal
@@ -137,22 +132,21 @@ def stack_exchange(address):
     if not STACK_EXCHANGE.search(site) or site.startswith("meta."):
         return None
     path = urlsplit(address).path
-    key = f"&key={os.environ['STACKEXCHANGE_KEY']}" if os.environ.get("STACKEXCHANGE_KEY") else ""
     if match := re.match(r"/(?:questions|q)/(\d+)", path):
         question_id = match[1]
     elif match := re.match(r"/(?:a|answers)/(\d+)", path):
-        found = get_json(f"https://api.stackexchange.com/2.3/answers/{match[1]}?site={site}{key}").get("items") or []
+        found = get_json(f"https://api.stackexchange.com/2.3/answers/{match[1]}?site={site}").get("items") or []
         if not found:
             return None
         question_id = found[0]["question_id"]
     else:
         return None
-    api = "https://api.stackexchange.com/2.3/questions/{}?site={}&filter=withbody" + key
+    api = "https://api.stackexchange.com/2.3/questions/{}?site={}&filter=withbody"
     questions = get_json(api.format(question_id, site)).get("items") or []
     if not questions:
         return None
     question = questions[0]
-    answers = get_json(f"https://api.stackexchange.com/2.3/questions/{question_id}/answers?site={site}&filter=withbody&sort=votes&pagesize=10{key}").get("items") or []
+    answers = get_json(f"https://api.stackexchange.com/2.3/questions/{question_id}/answers?site={site}&filter=withbody&sort=votes&pagesize=10").get("items") or []
     answers.sort(key=lambda answer: (not answer.get("is_accepted"), -answer.get("score", 0)))
     title = html_text(question.get("title", ""))
     asked = f"Asked by {(question.get('owner') or {}).get('display_name', 'unknown')} · score {question.get('score', 0)} · {question.get('answer_count', 0)} answers"
@@ -229,25 +223,6 @@ def load_spec(address):
 
 
 # MARK: Stored copies
-
-
-def exa(address, refusal):
-    """Exa's copy of the page, when EXA_API_KEY is set. Exa crawls ahead, so it often holds pages that refuse fetches."""
-    key = os.environ.get("EXA_API_KEY")
-    if not key:
-        return None
-    deadline = time.monotonic() + STORED_SECONDS
-    body = json.dumps({"urls": [address], "text": True})
-    with requests.Session(headers={"user-agent": AGENT}) as session:
-        answer = fetch.load(session, deadline, "POST", "https://api.exa.ai/contents", body, {"content-type": "application/json", "x-api-key": key})[3]
-    try:
-        found = (json.loads(answer).get("results") or [None])[0]
-    except (ValueError, AttributeError):
-        return None
-    if not found or not (found.get("text") or "").strip():
-        return None
-    return {"url": found.get("url") or address, "title": found.get("title") or "", "text": found["text"].strip(),
-            "note": f"{address} refused the request ({refusal}), so this is Exa's stored copy. It may be out of date."}
 
 
 def wayback(address, refusal):
@@ -349,10 +324,9 @@ def crossref_doi(query, title=None):
 
 
 def openalex(doi, deadline=None):
-    key = f"&api_key={os.environ['OPENALEX_API_KEY']}" if os.environ.get("OPENALEX_API_KEY") else ""
     fields = "title,doi,publication_year,authorships,primary_location,locations,best_oa_location,abstract_inverted_index,cited_by_count,type"
     try:
-        return get_json(f"https://api.openalex.org/works/doi:{quote(doi, safe='/')}?select={fields}{key}", deadline)
+        return get_json(f"https://api.openalex.org/works/doi:{quote(doi, safe='/')}?select={fields}", deadline)
     except fetch.Unreadable as error:
         if "HTTP 404" in str(error):
             return None

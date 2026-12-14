@@ -144,28 +144,23 @@ page says when it was read another way.
   found from the address, or from Crossref. Then the full text comes from Europe PMC or a free copy
   that OpenAlex lists, such as a preprint or a repository's copy. Failing that, a stored copy of the
   page, or else the paper's record: authors, venue, abstract and links to free copies.
-- **Any page that refuses the fetch** is read from a stored copy: Exa's, when `EXA_API_KEY` is
-  set, or else the Internet Archive's most recent one, with its date.
+- **Any page that refuses the fetch** is read from the Internet Archive's most recent stored copy,
+  with its date.
 - **API docs** built by Redoc, Swagger UI, RapiDoc, Stoplight Elements or Scalar load their content
   from an OpenAPI or Swagger spec. fetch reads the spec and lists the endpoints. Append
   `#METHOD /path` to the page's URL, such as `#GET /pets/{id}`, for one endpoint's parameters,
   request body and responses. A spec fetched directly is shown the same way.
 
 These ways send the page's URL, or a paper's DOI, to other services: the Stack Exchange API,
-Crossref, OpenAlex, Europe PMC, the Internet Archive, and Exa when its key is set.
+Crossref, OpenAlex, Europe PMC and the Internet Archive.
+
+None of these services needs an API key. OpenAlex and the Stack Exchange API have small free
+daily limits for requests without a key, shared by everyone on your IP address.
 
 ### Settings
 
-Environment variables, all optional:
-
-| Variable | Effect |
-|---|---|
-| `EXA_API_KEY` | Read refused pages from Exa's stored copies (paid, by Exa) |
-| `OPENALEX_API_KEY` | OpenAlex's own daily budget, instead of the one shared by everyone on your IP |
-| `STACKEXCHANGE_KEY` | A higher Stack Exchange API quota than 300 requests a day |
-| `SHARP_SEARCH_WORKERS` | Tool calls at once (default 4, at most 32); more for a shared container |
-
-Pass them with `-e`, for example `docker run -i --rm -e OPENALEX_API_KEY=... <image>`.
+`SHARP_SEARCH_WORKERS` sets how many tool calls run at once (default 4, at most 32). A shared
+container may want more: `docker run -i --rm -e SHARP_SEARCH_WORKERS=8 <image>`.
 
 ## Blocked pages
 
