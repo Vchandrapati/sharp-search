@@ -14,6 +14,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import urldefrag, urljoin, urlsplit
 
@@ -42,6 +43,11 @@ NAT64 = ipaddress.ip_network("64:ff9b::/96")
 # A site's other IPs are tried when the first doesn't answer within CONNECT_MS.
 MAX_IPS = 3
 CONNECT_MS = 5000
+# Requests to one site are at least GAP seconds apart, and a site that answers 429 is left alone for its
+# Retry-After (BACKOFF without one, at most MAX_BACKOFF). This keeps your IP in good standing.
+GAP = 0.5
+BACKOFF = 10
+MAX_BACKOFF = 60
 NO_CONNECTION = re.compile(r"curl: \((7|28)\)|Failed to connect|Connection refused|Connection timed out|Could not connect", re.I)
 # PDFs are read by pdftext.py, with a larger download limit than pages: papers often run to several MB.
 PDF_READER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdftext.py")
@@ -383,10 +389,40 @@ def pin(session, ip, port):
     session.curl_options = {CurlOpt.CONNECT_TO: ffi.gc(pinned, lib.curl_slist_free_all)}
 
 
+next_turn = {}
+turns_lock = threading.Lock()
+
+
+def wait_turn(site, deadline):
+    """Waits until the site may get another request. Raises Unreadable when that's past the deadline."""
+    with turns_lock:
+        now = time.monotonic()
+        if len(next_turn) > 1000:
+            for name in [name for name, at in next_turn.items() if at < now]:
+                del next_turn[name]
+        start = max(now, next_turn.get(site, 0))
+        if start > now and start > deadline - 1:
+            raise Unreadable(f"could not load the page: {site} asked for fewer requests, try again in {int(start - now) + 1} s")
+        next_turn[site] = start + GAP
+    if start > now:
+        time.sleep(start - now)
+
+
+def back_off(site, response):
+    try:
+        seconds = float(response.headers.get("retry-after") or BACKOFF)
+    except ValueError:
+        seconds = BACKOFF
+    with turns_lock:
+        next_turn[site] = max(next_turn.get(site, 0), time.monotonic() + min(max(seconds, 0), MAX_BACKOFF))
+
+
 def load(session, deadline, method, address, data=None, headers=None, limit=None):
     """Redirects are followed here, not by curl, so that each target is checked. `limit` overrides MAX_BYTES for a text body."""
     for _ in range(MAX_REDIRECTS + 1):
         port, ips = addresses(address)
+        site = urlsplit(address).hostname
+        wait_turn(site, deadline)
         for attempt, ip in enumerate(ips):
             pin(session, ip, port)
             # The timeout argument only limits connecting and stalling, so a slow steady response
@@ -412,6 +448,8 @@ def load(session, deadline, method, address, data=None, headers=None, limit=None
             method, data, headers = "GET", None, None
     else:
         raise Unreadable("could not load the page: too many redirects")
+    if response.status_code == 429:
+        back_off(site, response)
     try:
         check_blocked(response.status_code)
         if response.status_code >= 400:

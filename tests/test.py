@@ -19,6 +19,8 @@ import sources
 
 # Most tests fetch the same address with different fakes, so the page cache is off unless a test turns it on.
 sources.CACHE_SECONDS = 0
+# The local test site answers many requests in a row; spacing them out would only slow the tests.
+fetch.GAP = 0
 
 
 def call(name, arguments):
@@ -685,6 +687,11 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.answer(200, PAPER, kind="application/octet-stream")
         elif path == "/blob":
             self.answer(200, b"\x00\x01binary", kind="application/octet-stream")
+        elif path == "/busy":
+            self.send_response(429)
+            self.send_header("retry-after", "30")
+            self.send_header("content-length", "0")
+            self.end_headers()
         elif path == "/picture":
             self.answer(200, b"\x89PNG", kind="image/png")
         elif path == "/search":
@@ -822,6 +829,25 @@ class Fetching(unittest.TestCase):
             fetch.fetch(self.base + "/blob")
         with mock.patch.object(fetch, "MAX_PDF_BYTES", 100), self.assertRaisesRegex(fetch.Unreadable, "the PDF is larger than 0 MB"):
             fetch.fetch(self.base + "/paper.pdf")
+
+    def test_requests_to_a_site_are_spaced_out(self):
+        fetch.next_turn.clear()
+        with mock.patch.object(fetch, "GAP", 0.3):
+            started = time.monotonic()
+            for _ in range(3):
+                fetch.fetch(self.base + "/page")
+            self.assertGreater(time.monotonic() - started, 0.6)
+        fetch.next_turn.clear()
+
+    def test_site_that_answers_429_is_left_alone(self):
+        fetch.next_turn.clear()
+        with self.assertRaisesRegex(fetch.Unreadable, "HTTP 429"):
+            fetch.fetch(self.base + "/busy")
+        started = time.monotonic()
+        with self.assertRaisesRegex(fetch.Unreadable, r"127.0.0.1 asked for fewer requests, try again in 3\d s"):
+            fetch.fetch(self.base + "/page")
+        self.assertLess(time.monotonic() - started, 1, "no waiting past the deadline")
+        fetch.next_turn.clear()
 
     def test_unreadable(self):
         with self.assertRaisesRegex(fetch.Unreadable, "HTTP 404"):
