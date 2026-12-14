@@ -12,6 +12,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import apispec
+import base64
 import fetch
 import pdftext
 import server
@@ -438,6 +439,41 @@ class Sources(unittest.TestCase):
         self.assertEqual((page["url"], page["title"]), ("https://stackoverflow.com/questions/11/how", "How to & why?"))
         self.assertEqual(page["text"], "Asked by Asker · score 5 · 2 answers · tags: python\n\nMy `code` fails\n\n"
                                        "## Accepted answer by A (score 3)\n\nUse this\n\n## Answer by B (score 9)\n\nSecond")
+
+    def test_github(self):
+        fetched = []
+
+        def fetcher(address, timeout=None):
+            fetched.append(address)
+            return {"url": address, "title": "", "text": "print('hi')\n" if address.endswith(".py") else "# Notes"}
+
+        with mock.patch.object(fetch, "fetch", fetcher):
+            code = sources.read("https://github.com/owner/repo/blob/feature/x/src/app.py")
+            notes = sources.read("https://github.com/owner/repo/blob/main/NOTES.md")
+        self.assertEqual(fetched, ["https://raw.githubusercontent.com/owner/repo/feature/x/src/app.py", "https://raw.githubusercontent.com/owner/repo/main/NOTES.md"])
+        self.assertEqual((code["title"], code["text"]), ("x/src/app.py", "```\nprint('hi')\n```"))
+        self.assertEqual(notes["text"], "# Notes")
+        asked = []
+        encoded = base64.b64encode("# repo\n\nWhat it does".encode()).decode()
+
+        def get_json(address, deadline=None):
+            asked.append(address)
+            return {"content": encoded[:10] + "\n" + encoded[10:], "encoding": "base64"}
+
+        with mock.patch.object(sources, "get_json", get_json), mock.patch.object(fetch, "fetch") as page:
+            readme = sources.read("https://github.com/owner/repo")
+            sources.read("https://github.com/owner/repo/tree/v2")
+        page.assert_not_called()
+        self.assertEqual(asked, ["https://api.github.com/repos/owner/repo/readme", "https://api.github.com/repos/owner/repo/readme?ref=v2"])
+        self.assertEqual((readme["title"], readme["text"]), ("owner/repo", "# repo\n\nWhat it does"))
+
+    def test_wikipedia(self):
+        fetched = []
+        text = "Cats are [mammals](https://en.wikipedia.org/api/rest_v1/page/html/Mammal)."
+        with mock.patch.object(fetch, "fetch", lambda address, timeout=None: fetched.append(address) or {"url": address, "title": "Cats", "text": text}):
+            page = sources.read("https://en.m.wikipedia.org/wiki/Cat_(animal)?useskin=x#History")
+        self.assertEqual(fetched, ["https://en.wikipedia.org/api/rest_v1/page/html/Cat_(animal)"])
+        self.assertEqual((page["url"], page["text"]), ("https://en.m.wikipedia.org/wiki/Cat_(animal)?useskin=x", "Cats are [mammals](https://en.wikipedia.org/wiki/Mammal)."))
 
     def test_arxiv_pdf_reads_the_html_version(self):
         with mock.patch.object(fetch, "fetch", lambda address, timeout=None: {"url": address, "title": "Paper", "text": "y" * 4000}):

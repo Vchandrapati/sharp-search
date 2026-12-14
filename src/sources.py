@@ -9,6 +9,7 @@ gets its record and abstract. Every request still goes through fetch.load, so th
 public-address checks apply. No API needs a key.
 """
 
+import base64
 import datetime
 import difflib
 import json
@@ -95,7 +96,7 @@ def focus(page, base, fragment):
 
 def read_page(address):
     """The page at `address`, with no #fragment."""
-    for route in (stack_exchange, arxiv_html):
+    for route in (stack_exchange, arxiv_html, github, wikipedia):
         try:
             page = route(address)
         except fetch.Unreadable:
@@ -201,6 +202,46 @@ def stack_exchange(address):
         parts.append(f"[{question['answer_count'] - len(answers)} lower-voted answers left out]")
     return {"url": question.get("link") or address, "title": title, "text": "\n\n".join(parts),
             "note": "Read through the Stack Exchange API"}
+
+
+# MARK: GitHub and Wikipedia
+
+
+def github(address):
+    """A file on GitHub from its raw copy, and a repository from its README: their pages show little of either."""
+    if host(address) != "github.com":
+        return None
+    parts = [part for part in urlsplit(address).path.split("/") if part]
+    if len(parts) >= 5 and parts[2] == "blob":
+        raw = "https://raw.githubusercontent.com/" + "/".join(parts[:2] + parts[3:])
+        page = fetch.fetch(raw)
+        name = parts[-1]
+        text = page["text"] if re.search(r"\.(md|markdown|txt|rst)$", name, re.I) or not page["text"].strip() else f"```\n{page['text'].rstrip()}\n```"
+        return {"url": address, "title": "/".join(parts[4:]), "text": text, "note": f"Read the raw file at {raw}"}
+    if len(parts) == 2 or (len(parts) == 4 and parts[2] == "tree"):
+        found = get_json(f"https://api.github.com/repos/{parts[0]}/{parts[1]}/readme" + (f"?ref={parts[3]}" if len(parts) == 4 else ""))
+        try:
+            readme = base64.b64decode(found.get("content") or "").decode("utf-8", errors="replace").strip()
+        except (ValueError, AttributeError):
+            return None
+        if not readme:
+            return None
+        return {"url": address, "title": f"{parts[0]}/{parts[1]}", "text": readme,
+                "note": "Read the repository's README through the GitHub API. Fetch a folder or file's address for more"}
+    return None
+
+
+def wikipedia(address):
+    """A Wikipedia article from Wikipedia's API, without the menus and the hundreds of links to other languages."""
+    site = host(address).replace(".m.wikipedia.org", ".wikipedia.org")
+    if not site.endswith(".wikipedia.org") or not (match := re.match(r"/wiki/([^?#]+)", urlsplit(address).path)):
+        return None
+    api = f"https://{site}/api/rest_v1/page/html/"
+    page = fetch.fetch(api + match[1])
+    if not page["text"].strip():
+        return None
+    # The API's links are relative to the API's address, not the article's.
+    return {**page, "url": address, "text": page["text"].replace(f"]({api}", f"](https://{site}/wiki/"), "note": "Read through Wikipedia's API"}
 
 
 # MARK: arXiv
