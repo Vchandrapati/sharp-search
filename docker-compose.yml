@@ -1,0 +1,17 @@
+# One sharp-search container that every MCP session shares, over HTTP at http://127.0.0.1:8080/mcp.
+# HTTP mode has no authentication, so the port is published on 127.0.0.1 only.
+services:
+  sharp-search:
+    image: ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
+    command: ["--http"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m

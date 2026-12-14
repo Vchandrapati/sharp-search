@@ -8,6 +8,16 @@ A minimal, fast and light MCP server that:
 - Passes bot checks
 - Needs no browser and no API keys
 
+This is a fork of [Belluxx/sharp-search](https://github.com/Belluxx/sharp-search). It adds:
+
+- Page and search text wrapped in `<untrusted-web-content>` tags, from
+  [upstream PR #5](https://github.com/Belluxx/sharp-search/pull/5)
+- Elements hidden with an inline `display: none` or `visibility: hidden` style are dropped
+- Long pages are read from one snapshot, so every chunk comes from the same download, and a page
+  cut off at 2 MB says so
+- Its own image, `ghcr.io/vchandrapati/sharp-search-mcp`, with pinned versions in the install
+  commands, and a shared container setup
+
 ## Comparison
 
 <picture>
@@ -41,28 +51,48 @@ Search hits: queries, out of 30, with the expected page in the top 5 results.
 Pull the image first (so the client doesn't time out on the first start while it downloads):
 
 ```sh
-docker pull ghcr.io/belluxx/sharp-search-mcp
+docker pull ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
 ```
 
 Claude Code:
 
 ```sh
-claude mcp add -s user sharp-search -- docker run -i --rm --pull=always ghcr.io/belluxx/sharp-search-mcp
+claude mcp add -s user sharp-search -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
 ```
 
 Codex:
 
 ```sh
-codex mcp add sharp-search -- docker run -i --rm --pull=always ghcr.io/belluxx/sharp-search-mcp
+codex mcp add sharp-search -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
 ```
 
 Pi:
 
 ```sh
-pi mcp add sharp-search --exposure direct -- docker run -i --rm --pull=always ghcr.io/belluxx/sharp-search-mcp
+pi mcp add sharp-search --exposure direct -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
 ```
 
-For Cursor and VS Code, in one click: [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=sharp-search&config=eyJjb21tYW5kIjoiZG9ja2VyIiwiYXJncyI6WyJydW4iLCItaSIsIi0tcm0iLCItLXB1bGw9YWx3YXlzIiwiZ2hjci5pby9iZWxsdXh4L3NoYXJwLXNlYXJjaC1tY3AiXX0=) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sharp-search&config=%7B%22command%22%3A%22docker%22%2C%22args%22%3A%5B%22run%22%2C%22-i%22%2C%22--rm%22%2C%22--pull%3Dalways%22%2C%22ghcr.io%2Fbelluxx%2Fsharp-search-mcp%22%5D%7D)
+For Cursor and VS Code, in one click: [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=sharp-search&config=eyJjb21tYW5kIjoiZG9ja2VyIiwiYXJncyI6WyJydW4iLCItaSIsIi0tcm0iLCJnaGNyLmlvL3ZjaGFuZHJhcGF0aS9zaGFycC1zZWFyY2gtbWNwOjEuMy4wIl19) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sharp-search&config=%7B%22command%22%3A%22docker%22%2C%22args%22%3A%5B%22run%22%2C%22-i%22%2C%22--rm%22%2C%22ghcr.io%2Fvchandrapati%2Fsharp-search-mcp%3A1.3.0%22%5D%7D)
+
+The commands pin a version. To update, change the version in them and pull the new image.
+
+### One container for every session
+
+The commands above start a container for each session of your MCP client. To run a single
+container that all sessions share, start it in HTTP mode with [docker-compose.yml](docker-compose.yml):
+
+```sh
+docker compose up -d
+```
+
+Then add it to Claude Code:
+
+```sh
+claude mcp add -s user --transport http sharp-search http://127.0.0.1:8080/mcp
+```
+
+HTTP mode has no authentication, so the compose file publishes the port on `127.0.0.1` only. Don't
+expose it to your network.
 
 ## How it works
 
@@ -78,7 +108,7 @@ A fetch sends requests as Safari. If a site blocks it, it is fetched again as th
 of Slack and iMessage. To skip those retries, add `--no-fallbacks`:
 
 ```sh
-docker run -i --rm --pull=always ghcr.io/belluxx/sharp-search-mcp --no-fallbacks
+docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0 --no-fallbacks
 ```
 
 ## Security stuff
@@ -87,9 +117,14 @@ docker run -i --rm --pull=always ghcr.io/belluxx/sharp-search-mcp --no-fallbacks
   LAN.
 - Bot-check scripts run in [happy-dom](https://github.com/capricorn86/happy-dom), inside a Deno
   sandbox with no file, process or network access + a time and memory limit.
+- Pages can hold instructions meant for the agent (prompt injection). fetch returns page text as
+  it is, without a model in between, so search results and pages are wrapped in
+  `<untrusted-web-content>` tags and elements hidden by an inline style are dropped. That helps the
+  model tell the page from the server's own text, but it doesn't stop prompt injection. Be careful
+  when the agent also has shell access or credentials.
 
 For extra hardening:
 
 ```sh
-docker run -i --rm --pull=always --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 512m ghcr.io/belluxx/sharp-search-mcp
+docker run -i --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 512m ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
 ```

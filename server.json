@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.Belluxx/sharp-search",
+  "name": "io.github.Vchandrapati/sharp-search",
   "title": "sharp-search",
   "description": "Web search and page fetching, passing bot challenges. No config, no API keys.",
   "repository": {
-    "url": "https://github.com/Belluxx/sharp-search",
+    "url": "https://github.com/Vchandrapati/sharp-search",
     "source": "github"
   },
-  "version": "1.2.1",
+  "version": "1.3.0",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/belluxx/sharp-search-mcp:1.2.1",
+      "identifier": "ghcr.io/vchandrapati/sharp-search-mcp:1.3.0",
       "transport": {
         "type": "stdio"
       }

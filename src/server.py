@@ -220,7 +220,7 @@ def answer(message):
     if method == "initialize":
         # Nothing this server uses differs between protocol versions.
         result = {"protocolVersion": params.get("protocolVersion") or "2025-11-25", "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "sharp-search", "version": "1.2.1"}}
+                  "serverInfo": {"name": "sharp-search", "version": "1.3.0"}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
