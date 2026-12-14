@@ -423,9 +423,9 @@ def check_blocked(status, body=b""):
         raise Blocked("could not load the page: blocked by a bot check")
 
 
-def fetch(address):
-    """Fetch `address` as {"url", "title", "text"}. Raises Unreadable on failure."""
-    deadline = time.monotonic() + TIMEOUT
+def fetch(address, timeout=None):
+    """Fetch `address` as {"url", "title", "text"}, within `timeout` seconds (default TIMEOUT). Raises Unreadable on failure."""
+    deadline = time.monotonic() + (timeout or TIMEOUT)
     page = refusal = None
     try:
         with requests.Session(impersonate="safari") as session:

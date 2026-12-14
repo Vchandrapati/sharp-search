@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import fetch
 import pdftext
 import server
+import sources
 
 
 def call(name, arguments):
@@ -248,6 +249,133 @@ class Pdf(unittest.TestCase):
     def test_time_is_limited(self):
         with mock.patch.object(fetch, "PDF_SECONDS", 0.001), self.assertRaisesRegex(fetch.Unreadable, "took too long"):
             fetch.pdf_text(PAPER)
+
+
+WORK = {
+    "title": "A Paper", "doi": "https://doi.org/10.1000/x", "publication_year": 2025, "cited_by_count": 3,
+    "authorships": [{"author": {"display_name": "Ada"}}, {"author": {"display_name": "Bo"}}],
+    "primary_location": {"source": {"display_name": "Journal"}},
+    "abstract_inverted_index": {"We": [0], "study": [1], "papers.": [2]},
+    "best_oa_location": {"is_oa": True, "pdf_url": "https://repo.example/paper.pdf", "landing_page_url": "https://repo.example/paper"},
+    "locations": [{"is_oa": False, "landing_page_url": "https://publisher.example/x"}, {"is_oa": True, "landing_page_url": "https://doi.org/10.1000/x"},
+                  {"is_oa": True, "pdf_url": "https://repo.example/paper.pdf"}],
+}
+
+
+class Sources(unittest.TestCase):
+    def test_doi_of_addresses(self):
+        for address, doi in [
+            ("https://doi.org/10.1111/jofi.13368", "10.1111/jofi.13368"),
+            ("https://onlinelibrary.wiley.com/doi/epdf/10.1111/jofi.13368", "10.1111/jofi.13368"),
+            ("https://link.springer.com/article/10.1007/s10462-024-10888-y", "10.1007/s10462-024-10888-y"),
+            ("https://www.biorxiv.org/content/10.64898/2026.11.06.764824v1.full", "10.64898/2026.11.06.764824"),
+            ("https://www.biorxiv.org/content/10.1101/2024.05.06.592752v2.full.pdf", "10.1101/2024.05.06.592752"),
+            ("https://papers.ssrn.com/sol3/papers.cfm?abstract_id=4850039", "10.2139/ssrn.4850039"),
+            ("https://www.nature.com/articles/s41586-021-03819-2", "10.1038/s41586-021-03819-2"),
+            ("https://example.com/blog/post", None),
+        ]:
+            with self.subTest(address):
+                self.assertEqual(sources.doi_of(address), doi)
+
+    def test_doi_from_crossref(self):
+        answers = {"alternative-id": {"message": {"items": [{"DOI": "10.1016/j.datak.2025.102480", "title": ["LLMs"]}]}},
+                   "query.title": {"message": {"items": [{"DOI": "10.1/other", "title": ["Something else entirely"]}]}}}
+        with mock.patch.object(sources, "get_json", lambda address: next(answer for key, answer in answers.items() if key in address)):
+            self.assertEqual(sources.doi_of("https://www.sciencedirect.com/science/article/pii/S0169023X25000758"), "10.1016/j.datak.2025.102480")
+            self.assertIsNone(sources.doi_of("https://www.researchgate.net/publication/375695004_Large_Language_Models_in_Finance_A_Survey"),
+                              "a title search only counts when the title matches")
+
+    def test_blocked_paper_is_read_from_a_free_copy(self):
+        fetched = []
+
+        def fetcher(address, timeout=None):
+            fetched.append(address)
+            if address.startswith("https://publisher.example"):
+                raise fetch.Unreadable("could not load the page: HTTP 403")
+            return {"url": address, "title": "Copy", "text": "x" * 4000}
+
+        with mock.patch.object(fetch, "fetch", fetcher), mock.patch.object(sources, "europe_pmc", lambda doi, deadline=None: None), \
+                mock.patch.object(sources, "openalex", lambda doi, deadline=None: WORK):
+            page = sources.read("https://publisher.example/doi/10.1000/x")
+        self.assertEqual(fetched, ["https://publisher.example/doi/10.1000/x", "https://repo.example/paper.pdf"])
+        self.assertEqual(page["url"], "https://repo.example/paper.pdf")
+        self.assertIn("refused the request (could not load the page: HTTP 403), so this is a free copy from https://repo.example/paper.pdf", page["note"])
+
+    def test_blocked_paper_without_a_copy_gives_its_record(self):
+        def fetcher(address, timeout=None):
+            if address.startswith("https://publisher.example"):
+                raise fetch.Unreadable("could not load the page: blocked by a bot check")
+            return {"url": address, "title": "", "text": "Sign in to download"}
+
+        with mock.patch.object(fetch, "fetch", fetcher), mock.patch.object(sources, "europe_pmc", lambda doi, deadline=None: None), \
+                mock.patch.object(sources, "openalex", lambda doi, deadline=None: WORK):
+            page = sources.read("https://publisher.example/doi/10.1000/x")
+        self.assertEqual(page["title"], "A Paper")
+        self.assertEqual(page["text"], "Authors: Ada, Bo\nPublished: 2025 · Journal\nDOI: https://doi.org/10.1000/x\nCited by: 3\n\n## Abstract\n\nWe study papers.\n\n"
+                                       "## Free copies\n\n- https://repo.example/paper.pdf\n- https://repo.example/paper\n- https://doi.org/10.1000/x")
+        self.assertIn("record from OpenAlex", page["note"])
+
+    def test_europe_pmc_full_text_comes_first(self):
+        with mock.patch.object(fetch, "fetch", mock.Mock(side_effect=fetch.Unreadable("could not load the page: HTTP 403"))), \
+                mock.patch.object(sources, "europe_pmc", lambda doi, deadline=None: {"title": "Preprint", "text": "Full text"}), \
+                mock.patch.object(sources, "openalex") as openalex:
+            page = sources.read("https://www.biorxiv.org/content/10.64898/2026.11.06.764824v1")
+        self.assertEqual((page["title"], page["text"]), ("Preprint", "Full text"))
+        self.assertIn("full text from Europe PMC", page["note"])
+        openalex.assert_not_called()
+
+    def test_errors_a_copy_cant_fix_are_kept(self):
+        for error in ["could not load the page: HTTP 404", "not a text page: image/png", "localhost is not a public address"]:
+            with self.subTest(error), mock.patch.object(fetch, "fetch", mock.Mock(side_effect=fetch.Unreadable(error))), \
+                    mock.patch.object(sources, "paper") as paper, self.assertRaisesRegex(fetch.Unreadable, error):
+                sources.read("https://doi.org/10.1000/x")
+            paper.assert_not_called()
+
+    def test_stack_exchange(self):
+        answers = {
+            "/questions/11?": {"items": [{"title": "How to &amp; why?", "body": "<p>My <code>code</code> fails</p>", "score": 5, "answer_count": 2,
+                                         "tags": ["python"], "owner": {"display_name": "Asker"}, "link": "https://stackoverflow.com/questions/11/how"}]},
+            "/questions/11/answers": {"items": [{"body": "<p>Second</p>", "score": 9, "owner": {"display_name": "B"}},
+                                                {"body": "<p>Use this</p>", "score": 3, "is_accepted": True, "owner": {"display_name": "A"}}]},
+        }
+        with mock.patch.object(sources, "get_json", lambda address: next(answer for key, answer in answers.items() if key in address)), \
+                mock.patch.object(fetch, "fetch") as fetcher:
+            page = sources.read("https://stackoverflow.com/questions/11/how-to")
+        fetcher.assert_not_called()
+        self.assertEqual((page["url"], page["title"]), ("https://stackoverflow.com/questions/11/how", "How to & why?"))
+        self.assertEqual(page["text"], "Asked by Asker · score 5 · 2 answers · tags: python\n\nMy code fails\n\n"
+                                       "## Accepted answer by A (score 3)\n\nUse this\n\n## Answer by B (score 9)\n\nSecond")
+
+    def test_arxiv_pdf_reads_the_html_version(self):
+        with mock.patch.object(fetch, "fetch", lambda address, timeout=None: {"url": address, "title": "Paper", "text": "y" * 4000}):
+            page = sources.read("https://arxiv.org/pdf/1706.03762v7")
+        self.assertEqual(page["url"], "https://arxiv.org/html/1706.03762v7")
+        with mock.patch.object(fetch, "fetch", lambda address, timeout=None: {"url": address, "title": "", "text": "HTML is not available for the source."}):
+            self.assertEqual(sources.read("https://arxiv.org/pdf/2101.00001")["url"], "https://arxiv.org/pdf/2101.00001", "no HTML version: the PDF")
+
+    def test_api_calls_retry_once_when_overloaded(self):
+        calls = []
+
+        def load(session, deadline, method, address):
+            calls.append(address)
+            raise fetch.Unreadable("could not load the page: HTTP 503")
+
+        with mock.patch.object(fetch, "load", load), mock.patch.object(sources.time, "sleep"), self.assertRaisesRegex(fetch.Unreadable, "HTTP 503"):
+            sources.get("https://api.example/x")
+        self.assertEqual(len(calls), 2)
+
+    def test_jats(self):
+        xml = (b'<article xmlns:mml="http://www.w3.org/1998/Math/MathML"><front><article-meta><title-group><article-title>Beans</article-title></title-group>'
+               b'<abstract><p>Short.</p></abstract></article-meta></front><body><sec><title>Intro</title><p>Drought <xref>[1]</xref> and '
+               b'<mml:math alttext="x^2"><mml:mi>x</mml:mi></mml:math> growth.</p><sec><title>Plants</title><list><list-item><p>A</p></list-item>'
+               b'<list-item><p>B</p></list-item></list><fig><label>Figure 1</label><caption><p>Yield</p></caption></fig></sec></sec>'
+               b'<ref-list><ref>Citation</ref></ref-list></body></article>')
+        self.assertEqual(sources.jats(xml), ("Beans", "## Abstract\n\nShort.\n\n## Intro\n\nDrought [1] and x^2 growth.\n\n### Plants\n\n- A\n- B\n\n[Figure 1: Yield]"))
+
+    def test_note_is_outside_the_page_text(self):
+        with mock.patch.object(sources, "read", lambda address: {"url": address, "title": "T", "text": "body", "note": "Read another way"}):
+            result = text(call("fetch", {"url": "https://x.example/"}))
+        self.assertEqual(result, "[Read another way]\n\n<untrusted-web-content>\n# T\nhttps://x.example/\n\nbody\n</untrusted-web-content>")
 
 
 BOT_CHECK = (b'<form method="GET" action="/checked"><input type="hidden" name="solution"></form><script>document.cookie = "passed=1";'

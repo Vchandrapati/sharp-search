@@ -1,0 +1,376 @@
+"""Other ways to read a page than fetching it: site APIs, and free copies of papers when a publisher refuses.
+
+read() is what the fetch tool calls. Before fetching, it reads Stack Exchange questions through the
+Stack Exchange API, and an arXiv PDF from arXiv's HTML version. When a fetch is refused and the page
+is a paper with a DOI, it reads the full text from Europe PMC or a free copy that OpenAlex lists, or
+else returns the paper's record and abstract. Every request still goes through fetch.load, so the
+same public-address checks apply.
+
+Optional environment variables: OPENALEX_API_KEY, STACKEXCHANGE_KEY.
+"""
+
+import difflib
+import json
+import os
+import re
+import time
+from urllib.parse import quote, urlsplit
+
+import lxml.etree
+from curl_cffi import requests
+
+import fetch
+
+# Seconds for each API request, and for each free copy of a paper that is tried. Europe PMC takes up
+# to a minute to send a full text. Everything after a refused fetch shares PAPER_SECONDS.
+API_SECONDS = 15
+FULL_TEXT_SECONDS = 45
+COPY_SECONDS = 20
+PAPER_SECONDS = 75
+# APIs refuse requests that don't say what they come from.
+AGENT = "sharp-search (+https://github.com/Vchandrapati/sharp-search)"
+COPIES = 3
+# Less text than this from a free copy is a landing page, not the paper.
+FULL_TEXT = 3000
+MAX_AUTHORS = 10
+MATHML = "{http://www.w3.org/1998/Math/MathML}math"
+
+DOI = re.compile(r"\b(10\.\d{4,9}/[^\s?#&\"'<>]+)")
+# What follows a DOI in some sites' addresses, and is not part of it.
+DOI_SUFFIX = re.compile(r"(v\d+)?(\.full(\.pdf|-text)?|\.abstract|\.pdf|/(full|abstract|pdf|epdf|html|fulltext))*/?$", re.I)
+STACK_EXCHANGE = re.compile(r"(^|\.)(stackoverflow\.com|superuser\.com|serverfault\.com|askubuntu\.com|mathoverflow\.net|stackapps\.com|stackexchange\.com)$")
+# Errors that a copy elsewhere can't help with.
+FINAL = ("not a public address", "not an http(s) URL", "could not resolve", "not a text page", "PDF", "HTTP 404", "HTTP 410")
+
+
+def read(address):
+    """The page at `address` as {"url", "title", "text"}, with "note" when it was read another way than fetching it."""
+    for route in (stack_exchange, arxiv_html):
+        try:
+            page = route(address)
+        except fetch.Unreadable:
+            page = None
+        if page:
+            return page
+    try:
+        return fetch.fetch(address)
+    except fetch.Unreadable as error:
+        if any(final in str(error) for final in FINAL):
+            raise
+        refusal = error
+    page = paper(address, refusal)
+    if page:
+        return page
+    raise refusal
+
+
+def get(address, seconds=API_SECONDS, deadline=None):
+    """The body of an API response, within `seconds` and before `deadline`."""
+    end = time.monotonic() + seconds
+    if deadline is not None:
+        end = min(end, deadline)
+    for attempt in range(2):
+        if end - time.monotonic() < 1:
+            raise fetch.Unreadable("could not load the page: timed out")
+        try:
+            with requests.Session(headers={"user-agent": AGENT}) as session:
+                return fetch.load(session, end, "GET", address)[3]
+        except fetch.Unreadable as error:
+            # APIs are sometimes briefly overloaded: one more try.
+            if attempt or not re.search(r"HTTP 50[234]$", str(error)):
+                raise
+            time.sleep(2)
+
+
+def get_json(address, deadline=None):
+    try:
+        return json.loads(get(address, deadline=deadline))
+    except ValueError:
+        raise fetch.Unreadable("the API returned an invalid response") from None
+
+
+def host(address):
+    try:
+        return (urlsplit(address).hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return ""
+
+
+def html_text(html):
+    return fetch.page_text(f"<html><body>{html}</body></html>".encode(), "https://stackoverflow.com/", "utf-8")[1]
+
+
+# MARK: Stack Exchange
+
+
+def stack_exchange(address):
+    site = host(address)
+    if not STACK_EXCHANGE.search(site) or site.startswith("meta."):
+        return None
+    path = urlsplit(address).path
+    key = f"&key={os.environ['STACKEXCHANGE_KEY']}" if os.environ.get("STACKEXCHANGE_KEY") else ""
+    if match := re.match(r"/(?:questions|q)/(\d+)", path):
+        question_id = match[1]
+    elif match := re.match(r"/(?:a|answers)/(\d+)", path):
+        found = get_json(f"https://api.stackexchange.com/2.3/answers/{match[1]}?site={site}{key}").get("items") or []
+        if not found:
+            return None
+        question_id = found[0]["question_id"]
+    else:
+        return None
+    api = "https://api.stackexchange.com/2.3/questions/{}?site={}&filter=withbody" + key
+    questions = get_json(api.format(question_id, site)).get("items") or []
+    if not questions:
+        return None
+    question = questions[0]
+    answers = get_json(f"https://api.stackexchange.com/2.3/questions/{question_id}/answers?site={site}&filter=withbody&sort=votes&pagesize=10{key}").get("items") or []
+    answers.sort(key=lambda answer: (not answer.get("is_accepted"), -answer.get("score", 0)))
+    title = html_text(question.get("title", ""))
+    asked = f"Asked by {(question.get('owner') or {}).get('display_name', 'unknown')} · score {question.get('score', 0)} · {question.get('answer_count', 0)} answers"
+    if question.get("tags"):
+        asked += " · tags: " + ", ".join(question["tags"])
+    parts = [asked, html_text(question.get("body", ""))]
+    for answer in answers:
+        label = "Accepted answer" if answer.get("is_accepted") else "Answer"
+        author = (answer.get("owner") or {}).get("display_name", "unknown")
+        parts.append(f"## {label} by {author} (score {answer.get('score', 0)})\n\n{html_text(answer.get('body', ''))}")
+    if question.get("answer_count", 0) > len(answers):
+        parts.append(f"[{question['answer_count'] - len(answers)} lower-voted answers left out]")
+    return {"url": question.get("link") or address, "title": title, "text": "\n\n".join(parts),
+            "note": "Read through the Stack Exchange API"}
+
+
+# MARK: arXiv
+
+
+def arxiv_html(address):
+    """arXiv's HTML version of a paper reads better than its PDF: tables stay tables and math stays LaTeX."""
+    if host(address) != "arxiv.org" or not (match := re.match(r"/pdf/([\w./-]+?)(?:\.pdf)?/?$", urlsplit(address).path)):
+        return None
+    page = fetch.fetch(f"https://arxiv.org/html/{match[1]}")
+    # Papers without an HTML version answer with a short page that says so.
+    if len(page["text"]) < FULL_TEXT or "HTML is not available" in page["text"][:2000]:
+        return None
+    return {**page, "note": f"Read arXiv's HTML version of {address}"}
+
+
+# MARK: Papers
+
+
+def paper(address, refusal):
+    """The full text of a paper from a free copy, or its record and abstract. None if the address isn't a paper."""
+    deadline = time.monotonic() + PAPER_SECONDS
+    doi = doi_of(address)
+    if not doi:
+        return None
+    blocked = host(address)
+    why = f"{address} refused the request ({refusal})"
+    try:
+        epmc = europe_pmc(doi, deadline)
+    except fetch.Unreadable:
+        epmc = None
+    if epmc and epmc.get("text"):
+        return {**epmc, "url": address, "note": f"{why}, so this is the full text from Europe PMC"}
+    try:
+        work = openalex(doi, deadline)
+    except fetch.Unreadable:
+        work = None
+    if work:
+        tried = 0
+        for copy in free_copies(work):
+            left = deadline - time.monotonic()
+            if tried == COPIES or left < 5:
+                break
+            if host(copy) in (blocked, "doi.org"):
+                continue
+            tried += 1
+            try:
+                page = fetch.fetch(copy, timeout=min(COPY_SECONDS, left))
+            except fetch.Unreadable:
+                continue
+            if len(page["text"]) >= FULL_TEXT:
+                return {**page, "note": f"{why}, so this is a free copy from {page['url']}, listed by OpenAlex. It may be a preprint or another version."}
+        return {"url": address, "title": work.get("title") or "", "text": record(work, epmc), "note": f"{why}, so this is the paper's record from OpenAlex"}
+    if epmc:
+        return {"url": address, "title": epmc.get("title") or "", "text": epmc_record(epmc), "note": f"{why}, so this is the paper's record from Europe PMC"}
+    return None
+
+
+def doi_of(address):
+    """The DOI of the paper at `address`, from the address itself or, for ScienceDirect and ResearchGate, from Crossref."""
+    site, path = host(address), urlsplit(address).path
+    if site == "doi.org" or site == "dx.doi.org":
+        return clean_doi(path.lstrip("/"))
+    if site.endswith("ssrn.com") and (match := re.search(r"abstract_?id=(\d+)", address, re.I)):
+        return f"10.2139/ssrn.{match[1]}"
+    if site == "nature.com" and (match := re.match(r"/articles/([\w.-]+)", path)):
+        return f"10.1038/{match[1]}"
+    if site.endswith("sciencedirect.com") and (match := re.search(r"/pii/(S?[\dX]+)", path, re.I)):
+        return crossref_doi(f"filter=alternative-id:{match[1]}")
+    if site == "researchgate.net" and (match := re.match(r"/publication/\d+_(.+)", path)):
+        title = match[1].replace("_", " ")
+        return crossref_doi(f"query.title={quote(title)}", title)
+    if match := DOI.search(address.split("://", 1)[-1].split("?", 1)[0]):
+        return clean_doi(match[1])
+    return None
+
+
+def clean_doi(doi):
+    doi = DOI_SUFFIX.sub("", re.sub(r"%2F", "/", doi, flags=re.I))
+    return doi if DOI.fullmatch(doi) else None
+
+
+def crossref_doi(query, title=None):
+    try:
+        items = get_json(f"https://api.crossref.org/works?{query}&rows=1&select=DOI,title")["message"]["items"]
+    except (fetch.Unreadable, KeyError, TypeError):
+        return None
+    if not items:
+        return None
+    found = (items[0].get("title") or [""])[0]
+    # A search by title finds something for any title, so only a close match counts.
+    if title and difflib.SequenceMatcher(None, re.sub(r"\W+", " ", title.lower()), re.sub(r"\W+", " ", found.lower())).ratio() < 0.9:
+        return None
+    return items[0].get("DOI")
+
+
+def openalex(doi, deadline=None):
+    key = f"&api_key={os.environ['OPENALEX_API_KEY']}" if os.environ.get("OPENALEX_API_KEY") else ""
+    fields = "title,doi,publication_year,authorships,primary_location,locations,best_oa_location,abstract_inverted_index,cited_by_count,type"
+    try:
+        return get_json(f"https://api.openalex.org/works/doi:{quote(doi, safe='/')}?select={fields}{key}", deadline)
+    except fetch.Unreadable as error:
+        if "HTTP 404" in str(error):
+            return None
+        raise
+
+
+def free_copies(work):
+    """Addresses of free copies, best first: the best copy, then the others, PDFs before landing pages."""
+    locations = [work.get("best_oa_location") or {}] + list(work.get("locations") or [])
+    seen = []
+    for location in locations:
+        if location and location.get("is_oa"):
+            for address in (location.get("pdf_url"), location.get("landing_page_url")):
+                if address and address not in seen:
+                    seen.append(address)
+    return seen
+
+
+def abstract(index):
+    """OpenAlex stores abstracts as {word: [positions]}."""
+    if not isinstance(index, dict):
+        return ""
+    words = sorted((position, word) for word, positions in index.items() for position in positions)
+    return " ".join(word for _, word in words)
+
+
+def record(work, epmc=None):
+    authors = [(item.get("author") or {}).get("display_name") for item in work.get("authorships") or []]
+    authors = [name for name in authors if name]
+    lines = []
+    if authors:
+        lines.append("Authors: " + ", ".join(authors[:MAX_AUTHORS]) + (f" and {len(authors) - MAX_AUTHORS} more" if len(authors) > MAX_AUTHORS else ""))
+    venue = ((work.get("primary_location") or {}).get("source") or {}).get("display_name")
+    published = " · ".join(part for part in (str(work.get("publication_year") or ""), venue) if part)
+    if published:
+        lines.append("Published: " + published)
+    if work.get("doi"):
+        lines.append("DOI: " + work["doi"])
+    if work.get("cited_by_count") is not None:
+        lines.append(f"Cited by: {work['cited_by_count']}")
+    text = abstract(work.get("abstract_inverted_index")) or (epmc or {}).get("abstract") or ""
+    parts = ["\n".join(lines)]
+    if text:
+        parts.append("## Abstract\n\n" + text)
+    copies = free_copies(work)
+    parts.append("## Free copies\n\n" + "\n".join(f"- {copy}" for copy in copies) if copies else "No free copy is listed.")
+    return "\n\n".join(parts)
+
+
+# MARK: Europe PMC
+
+
+def europe_pmc(doi, deadline=None):
+    """{"title", "abstract"} for a paper Europe PMC holds, with "text" when it has the full text. None if it doesn't hold it."""
+    query = quote(f'DOI:"{doi}"')
+    results = get_json(f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={query}&resultType=core&format=json", deadline)
+    found = ((results.get("resultList") or {}).get("result") or [])
+    if not found:
+        return None
+    item = found[0]
+    paper = {"title": html_text(item.get("title") or ""), "abstract": html_text(item.get("abstractText") or ""),
+             "authors": item.get("authorString") or "", "year": item.get("pubYear") or "", "doi": doi}
+    if item.get("inEPMC") == "Y" or item.get("inPMC") == "Y":
+        identifier = item.get("pmcid") or item.get("id")
+        try:
+            title, text = jats(get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{identifier}/fullTextXML", FULL_TEXT_SECONDS, deadline))
+        except (fetch.Unreadable, lxml.etree.LxmlError, ValueError):
+            text = ""
+        if text:
+            paper.update(title=title or paper["title"], text=text)
+    return paper
+
+
+def epmc_record(paper):
+    lines = [line for line in (paper.get("authors") and "Authors: " + paper["authors"], paper.get("year") and "Published: " + paper["year"], "DOI: https://doi.org/" + paper["doi"]) if line]
+    return "\n".join(lines) + ("\n\n## Abstract\n\n" + paper["abstract"] if paper.get("abstract") else "")
+
+
+def jats(xml):
+    """The title and text of a JATS XML article, the format of PubMed Central and Europe PMC."""
+    parser = lxml.etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, recover=True)
+    root = lxml.etree.fromstring(xml, parser)
+    if root is None:
+        return "", ""
+    for math in list(root.iter(MATHML)):
+        tail = math.tail
+        replacement = math.get("alttext") or ""
+        parent = math.getparent()
+        if parent is not None:
+            previous = math.getprevious()
+            text = replacement + (tail or "")
+            if previous is not None:
+                previous.tail = (previous.tail or "") + text
+            else:
+                parent.text = (parent.text or "") + text
+            parent.remove(math)
+    title = inline(root.find(".//article-meta//article-title"))
+    out = []
+    for summary in root.iterfind(".//article-meta/abstract"):
+        out.append("## Abstract")
+        block(summary, out, 2)
+    body = root.find(".//body")
+    if body is not None:
+        block(body, out, 1)
+    return title, "\n\n".join(part for part in out if part.strip())
+
+
+def inline(node):
+    return " ".join("".join(node.itertext()).split()) if node is not None else ""
+
+
+def block(node, out, depth):
+    for child in node:
+        tag = child.tag if isinstance(child.tag, str) else ""
+        if tag == "sec":
+            heading = child.find("title")
+            if heading is not None and inline(heading):
+                out.append("#" * min(depth + 1, 6) + " " + inline(heading))
+            block(child, out, depth + 1)
+        elif tag == "p":
+            out.append(inline(child))
+        elif tag == "list":
+            out.append("\n".join("- " + inline(item) for item in child.iterfind("list-item")))
+        elif tag in ("fig", "table-wrap"):
+            caption = inline(child.find("caption"))
+            label = inline(child.find("label")) or ("Figure" if tag == "fig" else "Table")
+            if caption:
+                out.append(f"[{label}: {caption}]")
+        elif tag == "disp-formula":
+            tex = child.find(".//tex-math")
+            out.append(inline(tex) or inline(child))
+        elif tag in ("title", "label", "ref-list", "ack", "fn-group", "app-group", "glossary"):
+            continue
+        else:
+            block(child, out, depth)

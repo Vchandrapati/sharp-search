@@ -20,3 +20,7 @@ engines:
   # An extra general engine, for when the default ones reject a query.
   - name: yahoo
     disabled: false
+  # Crossref covers most papers with a DOI. Used by the science category, like arXiv, PubMed, OpenAlex
+  # and Semantic Scholar, which are on by default.
+  - name: crossref
+    disabled: false

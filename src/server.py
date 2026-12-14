@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import fetch
+import sources
 
 SEARXNG = "/usr/local/searxng"
 SEARXNG_PORT = 8888
@@ -170,7 +171,7 @@ def page_part(address, offset, snapshot=None):
     elif offset > 0:
         raise ToolError("A later chunk needs the snapshot given with the previous chunk. Fetch the URL again to start over.")
     else:
-        page = fetch.fetch(address)
+        page = sources.read(address)
     text = page["text"]
     start = min(max(0, offset), len(text))
     end = min(len(text), start + PAGE_CHARACTERS)
@@ -179,6 +180,9 @@ def page_part(address, offset, snapshot=None):
         part = (f"# {page['title']}\n" if page["title"] else "") + f"{page['url']}\n\n{part}"
     if start < end or start == 0:
         part = untrusted(part)
+    # How the page was read, when it wasn't a plain fetch: the server's own text, so outside the tags.
+    if start == 0 and page.get("note"):
+        part = f"[{page['note']}]\n\n{part}"
     if end < len(text):
         if snapshot is None:
             snapshot = secrets.token_urlsafe(12)
