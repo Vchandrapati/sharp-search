@@ -63,28 +63,28 @@ Search hits: queries, out of 30, with the expected page in the top 5 results.
 Pull the image first (so the client doesn't time out on the first start while it downloads):
 
 ```sh
-docker pull ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
+docker pull ghcr.io/vchandrapati/sharp-search-mcp:1.4.0
 ```
 
 Claude Code:
 
 ```sh
-claude mcp add -s user sharp-search -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
+claude mcp add -s user sharp-search -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.4.0
 ```
 
 Codex:
 
 ```sh
-codex mcp add sharp-search -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
+codex mcp add sharp-search -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.4.0
 ```
 
 Pi:
 
 ```sh
-pi mcp add sharp-search --exposure direct -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
+pi mcp add sharp-search --exposure direct -- docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.4.0
 ```
 
-For Cursor and VS Code, in one click: [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=sharp-search&config=eyJjb21tYW5kIjoiZG9ja2VyIiwiYXJncyI6WyJydW4iLCItaSIsIi0tcm0iLCJnaGNyLmlvL3ZjaGFuZHJhcGF0aS9zaGFycC1zZWFyY2gtbWNwOjEuMy4wIl19) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sharp-search&config=%7B%22command%22%3A%22docker%22%2C%22args%22%3A%5B%22run%22%2C%22-i%22%2C%22--rm%22%2C%22ghcr.io%2Fvchandrapati%2Fsharp-search-mcp%3A1.3.0%22%5D%7D)
+For Cursor and VS Code, in one click: [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=sharp-search&config=eyJjb21tYW5kIjoiZG9ja2VyIiwiYXJncyI6WyJydW4iLCItaSIsIi0tcm0iLCJnaGNyLmlvL3ZjaGFuZHJhcGF0aS9zaGFycC1zZWFyY2gtbWNwOjEuNC4wIl19) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sharp-search&config=%7B%22command%22%3A%22docker%22%2C%22args%22%3A%5B%22run%22%2C%22-i%22%2C%22--rm%22%2C%22ghcr.io%2Fvchandrapati%2Fsharp-search-mcp%3A1.4.0%22%5D%7D)
 
 The commands pin a version. To update, change the version in them and pull the new image.
 
@@ -173,7 +173,7 @@ A fetch sends requests as Safari. If a site blocks it, it is fetched again as th
 of Slack and iMessage. To skip those retries, add `--no-fallbacks`:
 
 ```sh
-docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0 --no-fallbacks
+docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.4.0 --no-fallbacks
 ```
 
 ## Security stuff
@@ -191,5 +191,5 @@ docker run -i --rm ghcr.io/vchandrapati/sharp-search-mcp:1.3.0 --no-fallbacks
 For extra hardening:
 
 ```sh
-docker run -i --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 512m ghcr.io/vchandrapati/sharp-search-mcp:1.3.0
+docker run -i --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 512m ghcr.io/vchandrapati/sharp-search-mcp:1.4.0
 ```
