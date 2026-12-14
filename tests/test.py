@@ -286,6 +286,15 @@ class Markdown(unittest.TestCase):
         body = b"<html><body><main><h1>Inside</h1><p>" + b"text " * 50 + b"</p></main><footer>x</footer></body></html>"
         self.assertTrue(fetch.page_text(body, "https://site.test/", "utf-8")[1].startswith("# Inside\n\ntext"), "no second copy of a heading inside main")
 
+    def test_reddit_comments_are_a_tree(self):
+        body = (b'<html><body><shreddit-post><h1>Post title</h1><div slot="text-body"><p>Body</p></div></shreddit-post>'
+                b'<shreddit-comment-tree><shreddit-comment author="alice" score="12" depth="0"><div slot="commentMeta">alice 3d ago</div>'
+                b'<div slot="comment"><p>First point</p><p>Second line</p></div><div slot="actionRow">Reply Share</div>'
+                b'<shreddit-comment author="bob" score="3" depth="1"><div slot="comment"><p>A reply</p></div></shreddit-comment></shreddit-comment>'
+                b'<shreddit-comment author="carol" depth="0"><div slot="comment"><p>Another</p></div></shreddit-comment></shreddit-comment-tree></body></html>')
+        self.assertEqual(fetch.page_text(body, "https://www.reddit.com/r/x/comments/1/", "utf-8")[1],
+                         "# Post title\n\nBody\n\n- u/alice (12 points): First point\n\n  Second line\n  - u/bob (3 points): A reply\n- u/carol: Another")
+
     def test_form_content_is_kept(self):
         # Some sites wrap the whole page in a form.
         body = b'<html><body>Shop<form><h1>Board</h1><label>Price <b>10</b></label><input value="1"><select><option>IT</option></select><textarea>Note</textarea><button>Buy</button></form></body></html>'

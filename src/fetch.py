@@ -135,6 +135,9 @@ def render(node, base, out):
     if tag == "li":
         render_item(node, base, out)
         return
+    if tag == "shreddit-comment":
+        render_comment(node, base, out)
+        return
     nested_list = tag in ("ul", "ol") and any(True for _ in node.iterancestors("li"))
     if tag == "br":
         out.append("\n")
@@ -182,6 +185,27 @@ def render_item(node, base, out):
         marker = f"{first + sum(1 for sibling in node.itersiblings('li', preceding=True) if shown(sibling))}."
     depth = max(0, sum(1 for _ in node.iterancestors("ul", "ol")) - 1)
     out.append("\n" + INDENT * depth + marker + " " + content)
+
+
+def render_comment(node, base, out):
+    """A Reddit comment as a list item: author, score and text, with its replies nested under it."""
+    depth = sum(1 for _ in node.iterancestors("shreddit-comment"))
+    replies = [child for child in node.iterdescendants("shreddit-comment") if next(child.iterancestors("shreddit-comment")) is node]
+    own = [element for element in node.iterdescendants() if isinstance(element.tag, str) and next(element.iterancestors("shreddit-comment")) is node]
+    body = [element for element in own if (element.get("id") or "").endswith("-comment-rtjson-content")] or [
+        element for element in own if element.get("slot") == "comment"]
+    inner = Out(out.tables)
+    for child in body:
+        render(child, base, inner)
+    text = "".join(inner).strip(" \t\r\n" + INDENT)
+    author = node.get("author") or "unknown"
+    score = f" ({node.get('score')} points)" if node.get("score") not in (None, "") else ""
+    # Lines after the first stay under the comment's marker.
+    lines = re.sub(r"\n\s*\n+", "\n\n", text).split("\n")
+    text = "\n".join(lines[:1] + [INDENT * (depth + 1) + line if line.strip() else "" for line in lines[1:]])
+    out.append("\n" + INDENT * depth + f"- u/{author}{score}: " + (text or "[no text]"))
+    for reply in replies:
+        render(reply, base, out)
 
 
 def math_tex(node):
