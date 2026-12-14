@@ -121,6 +121,15 @@ OTHER_WAYS = {
         ("https://stackoverflow.com/questions/231767/what-does-the-yield-keyword-do-in-python", "generator"),
         ("https://superuser.com/questions/1/what-are-the-best-tools-to-browse-the-internet", "disk"),
     ],
+    "Documents": [
+        ("https://calibre-ebook.com/downloads/demos/demo.docx", "calibre"),
+        ("https://www.gutenberg.org/ebooks/11.epub3.images", "White Rabbit"),
+    ],
+    "Sites": [
+        ("https://github.com/Belluxx/sharp-search/blob/main/src/server.py", "def main"),
+        ("https://github.com/Belluxx/sharp-search", "bot checks"),
+        ("https://en.wikipedia.org/wiki/Transformer_(deep_learning)#History", "attention"),
+    ],
     "API docs": [
         ("https://developer.simprogroup.com/apidoc/?page=c9a28e7f0dbc3ed20a161351c4f29a7b", "Create a new quote"),
         ("https://petstore3.swagger.io/", "findByStatus"),

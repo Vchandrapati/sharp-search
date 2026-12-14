@@ -17,7 +17,11 @@ This is a fork of [Belluxx/sharp-search](https://github.com/Belluxx/sharp-search
   cut off at 2 MB says so
 - Its own image, `ghcr.io/vchandrapati/sharp-search-mcp`, with pinned versions in the install
   commands, and a shared container setup
-- PDFs are read as text
+- PDFs, Word, PowerPoint and Excel files and EPUB books are read as text
+- Reddit comments as a tree with authors and scores, GitHub files and READMEs, and Wikipedia
+  articles without the site around them
+- `#heading` after a URL reads just that section
+- Pages are kept for 15 minutes, and requests to one site are spaced out
 - Pages that refuse the fetch are read another way: papers from free copies or their record,
   Stack Exchange through its API, and any page from a stored copy (see
   [Reading pages another way](#reading-pages-another-way))
@@ -127,6 +131,8 @@ search:
 fetch:
 
 - `max_chars`: characters per chunk, from 1,000 to 40,000 (default)
+- `#heading` after the URL, such as `#installation` or Wikipedia's `#Early_history`, reads only
+  that section of the page
 - A long page is read in chunks: pass the `offset` and `snapshot` given at the end of a chunk to
   get the next one.
 
@@ -137,6 +143,11 @@ page says when it was read another way.
 
 - **PDFs** are turned into text, with a `[Page N]` line before each page. Up to 20 MB, and the
   first 500 pages.
+- **Word, PowerPoint and Excel files and EPUB books** are turned into text: headings, lists and
+  tables in documents, a section per slide, a table per sheet, and chapters in reading order.
+- **Reddit threads** show their comments as a tree: author, score and text, replies nested.
+- **GitHub** files are read from their raw copy, and a repository from its README.
+- **Wikipedia** articles are read from Wikipedia's API, without the menus and language links.
 - **arXiv PDFs** are read from arXiv's HTML version when there is one, which keeps tables and math.
 - **Stack Exchange questions** (Stack Overflow, Super User and the others) are read through the
   Stack Exchange API: the question, then the accepted answer and the others by score.
@@ -152,7 +163,10 @@ page says when it was read another way.
   request body and responses. A spec fetched directly is shown the same way.
 
 These ways send the page's URL, or a paper's DOI, to other services: the Stack Exchange API,
-Crossref, OpenAlex, Europe PMC and the Internet Archive.
+GitHub's API, Crossref, OpenAlex, Europe PMC and the Internet Archive.
+
+A page read in the last 15 minutes comes from memory, and requests to one site are at least half
+a second apart. A site that answers 429 (too many requests) is left alone for as long as it asks.
 
 None of these services needs an API key. OpenAlex and the Stack Exchange API have small free
 daily limits for requests without a key, shared by everyone on your IP address.
