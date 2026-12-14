@@ -272,6 +272,23 @@ class Chunks(unittest.TestCase):
         self.assertEqual((first["text"], again["text"], later["text"]), ("version 1", "version 1", "version 2"))
         self.assertEqual(loads, ["https://one.example/page", "https://one.example/page"], "the cache keys on the address without the #fragment")
 
+    def test_sections(self):
+        text = ("# Guide\n\nIntro\n\n## Creating tasks¶\n\nUse create_task.\n\n```\n# not a heading\n```\n\n### Groups\n\nTaskGroup too.\n\n"
+                "## Early history\n\nOld.\n\n## [Linked heading](https://x.example/a)\n\nLinked.")
+        page = {"url": "https://docs.example/guide", "title": "Guide", "text": text}
+        with mock.patch.object(fetch, "fetch", lambda address, timeout=None: page):
+            tasks = sources.read("https://docs.example/guide#creating-tasks")
+            wiki = sources.read("https://docs.example/guide#Early_history")
+            short = sources.read("https://docs.example/guide#linked")
+            missing = sources.read("https://docs.example/guide#nowhere")
+            route = sources.read("https://docs.example/guide#!/home")
+        self.assertEqual((tasks["url"], tasks["text"]), ("https://docs.example/guide#creating-tasks",
+                                                         "## Creating tasks¶\n\nUse create_task.\n\n```\n# not a heading\n```\n\n### Groups\n\nTaskGroup too."))
+        self.assertEqual(wiki["text"], "## Early history\n\nOld.")
+        self.assertEqual(short["text"], "## [Linked heading](https://x.example/a)\n\nLinked.")
+        self.assertEqual((missing["text"], missing["note"]), (text, "No heading matches #nowhere, so this is the whole page"))
+        self.assertEqual(route, page)
+
     def test_snapshots_keep_the_first_download(self):
         pages = iter([{"url": "https://one.example/", "title": "", "text": "a" * 40010}, {"url": "https://one.example/", "title": "", "text": "b" * 40010}])
         server.pages.clear()

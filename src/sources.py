@@ -1,7 +1,7 @@
 """Other ways to read a page than fetching it: site APIs, and free copies of papers when a publisher refuses.
 
 read() is what the fetch tool calls. It keeps pages for CACHE_SECONDS, and a #fragment after the
-address picks one endpoint of API docs. Before fetching, it reads Stack Exchange questions through the
+address picks one section of the page, or one endpoint of API docs. Before fetching, it reads Stack Exchange questions through the
 Stack Exchange API, and an arXiv PDF from arXiv's HTML version. When a fetch is refused and the page
 is a paper with a DOI, it reads the full text from Europe PMC or a free copy that OpenAlex lists.
 Then, for any refused page, it reads the Internet Archive's stored copy. A paper with none of these
@@ -80,7 +80,8 @@ def read(address):
 
 
 def focus(page, base, fragment):
-    """The part of the page that the #fragment asks for: one endpoint of API docs. Otherwise the whole page."""
+    """The part of the page that the #fragment asks for: one endpoint of API docs, or the section under a
+    heading. Otherwise the whole page."""
     wanted = ENDPOINT.fullmatch(fragment)
     if wanted and page.get("spec_source"):
         try:
@@ -91,7 +92,42 @@ def focus(page, base, fragment):
             method, path = wanted[1].upper(), wanted[2]
             text = apispec.endpoint(spec, method, path) or f"This API has no endpoint {method} {path}.\n\n" + page["text"]
             return {**page, "url": f"{base}#{method} {path}", "text": text}
-    return page
+    # Only a fragment that could name a heading: not a route such as #!/home or a text fragment.
+    if not re.fullmatch(r"[\w .,'()-]+", fragment):
+        return page
+    part = section(page["text"], fragment)
+    if part:
+        return {**page, "url": f"{base}#{fragment}", "text": part}
+    note = f"No heading matches #{fragment}, so this is the whole page"
+    return {**page, "note": f"{page['note']}. {note}" if page.get("note") else note}
+
+
+def slug(text):
+    """A heading as sites write it in an anchor: lower case, words joined by -. Wikipedia's _ counts as a space."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text).replace("_", " ").lower()
+    return re.sub(r"[\s-]+", "-", re.sub(r"[^\w\s-]", "", text)).strip("-")
+
+
+def section(text, fragment):
+    """The section under the heading that `fragment` names, down to the next heading at its level or above."""
+    wanted = slug(fragment)
+    if not wanted:
+        return None
+    lines = text.split("\n")
+    headings, code = [], False
+    for number, line in enumerate(lines):
+        if line.startswith("```"):
+            code = not code
+        elif not code and (match := re.match(r"(#{1,6}) +(.+)", line)):
+            headings.append((number, len(match[1]), slug(match[2])))
+    # The exact heading, else the first that starts with the fragment, as a short anchor often does.
+    found = next((heading for heading in headings if heading[2] == wanted), None) or \
+        next((heading for heading in headings if len(wanted) >= 3 and heading[2].startswith(wanted)), None)
+    if not found:
+        return None
+    start, level, _ = found
+    end = next((number for number, depth, _ in headings if number > start and depth <= level), len(lines))
+    return "\n".join(lines[start:end]).strip()
 
 
 def read_page(address):
