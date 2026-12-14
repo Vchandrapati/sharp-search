@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+import apispec
 import fetch
 import pdftext
 import server
@@ -423,6 +424,106 @@ class Sources(unittest.TestCase):
         self.assertEqual(result, "[Read another way]\n\n<untrusted-web-content>\n# T\nhttps://x.example/\n\nbody\n</untrusted-web-content>")
 
 
+SPEC = {
+    "swagger": "2.0", "info": {"title": "Shop API", "version": "1.0", "description": "<p>Sell <b>things</b>.</p>"}, "host": "api.shop.example", "basePath": "/v1",
+    "definitions": {"Item": {"type": "object", "required": ["Name"], "properties": {
+        "Name": {"type": "string", "description": "Shown to buyers"}, "Kind": {"type": "string", "enum": ["New", "Used"]},
+        "Parent": {"$ref": "#/definitions/Item"}, "Tags": {"type": "array", "items": {"type": "integer"}}}}},
+    "paths": {
+        "/items/": {"get": {"summary": "List items.", "tags": ["Items"], "parameters": [{"name": "page", "in": "query", "type": "integer", "description": "Page number"}],
+                            "responses": {"200": {"description": "The items", "schema": {"type": "array", "items": {"$ref": "#/definitions/Item"}}}}},
+                    "post": {"summary": "Create an item.", "tags": ["Items"], "parameters": [{"name": "Item", "in": "body", "required": True, "schema": {"$ref": "#/definitions/Item"}}],
+                             "responses": {"201": {"description": "Created"}}}},
+        "/old/{id}": {"parameters": [{"name": "id", "in": "path", "required": True, "type": "integer"}],
+                      "delete": {"summary": "Remove.", "deprecated": True, "responses": {"204": {"description": "Gone"}}}},
+    },
+}
+
+
+class ApiSpec(unittest.TestCase):
+    def test_finds_the_spec_of_doc_viewers(self):
+        for html, address in [
+            ("<redoc spec-url='./assets/json/abc.json' suppress-warnings></redoc>", "https://docs.example/apidoc/assets/json/abc.json"),
+            ('<rapi-doc spec-url="/openapi.yaml"></rapi-doc>', "https://docs.example/openapi.yaml"),
+            ('<script>Redoc.init("spec.json", {}, el)</script>', "https://docs.example/apidoc/spec.json"),
+            ('<script>const ui = SwaggerUIBundle({\n  url: "https://api.example/v3/openapi.json",\n  dom_id: "#ui"})</script>', "https://api.example/v3/openapi.json"),
+            ('<script>SwaggerUIBundle({ urls: [{url: "/v1.json", name: "v1"}] })</script>', "https://docs.example/v1.json"),
+            ('<script id="api-reference" data-url="/scalar.json"></script>', "https://docs.example/scalar.json"),
+            ("<p>No docs here</p>", None),
+        ]:
+            with self.subTest(html):
+                self.assertEqual(apispec.find(html, "https://docs.example/apidoc/?page=1"), address)
+
+    def test_swagger_ui_settings_script(self):
+        page = "https://petstore3.swagger.io/"
+        self.assertEqual(apispec.initializer('<script src="./swagger-ui-bundle.js"></script><script src="./swagger-initializer.js"> </script>', page),
+                         "https://petstore3.swagger.io/swagger-initializer.js")
+        self.assertEqual(apispec.find_in_script('window.ui = SwaggerUIBundle({ url: "https://petstore.swagger.io/v2/swagger.json", dom_id: "#ui" })', page),
+                         "https://petstore.swagger.io/v2/swagger.json")
+        worked_out = ('const fallback = "https://petstore.swagger.io/v2/swagger.json"; const hosts = `petstore3.swagger.io=https://petstore3.swagger.io/api/v3/openapi.json,'
+                      'other.io=https://other.io/openapi.json`; window.ui = SwaggerUIBundle({ url: chosen })')
+        self.assertEqual(apispec.find_in_script(worked_out, page), "https://petstore3.swagger.io/api/v3/openapi.json")
+        self.assertIsNone(apispec.find_in_script("window.ui = SwaggerUIBundle({ url: x })", page))
+
+    def test_parse(self):
+        self.assertEqual(apispec.parse(json.dumps(SPEC))["info"]["title"], "Shop API")
+        self.assertEqual(apispec.parse("openapi: 3.0.0\ninfo: {title: Y}\npaths: {}\n")["info"]["title"], "Y")
+        for text in ['{"name": "not a spec"}', "plain text", "", "{broken"]:
+            self.assertIsNone(apispec.parse(text), text)
+
+    def test_index(self):
+        self.assertEqual(apispec.index(SPEC, "https://docs.example/api#old"),
+                         "API: Shop API (version 1.0)\nServers: https://api.shop.example/v1\n\nSell things.\n\n"
+                         "3 endpoints. For one endpoint's parameters, request body and responses, fetch https://docs.example/api#METHOD /path, "
+                         "for example https://docs.example/api#GET /items/\n\n## Items\n\n- GET /items/: List items.\n- POST /items/: Create an item.\n\n"
+                         "## Other\n\n- DELETE /old/{id}: Remove. (deprecated)")
+
+    def test_endpoint(self):
+        self.assertEqual(apispec.endpoint(SPEC, "post", "/items/"),
+                         "## POST /items/\nCreate an item.\n\n### Request body\n\n"
+                         "- Name (string, required): Shown to buyers\n- Kind (string, one of New, Used)\n- Parent (object)\n"
+                         "  (the same object again)\n- Tags (array of integer)\n\n### Responses\n\n- 201: Created")
+        self.assertEqual(apispec.endpoint(SPEC, "GET", "/items/").split("### Responses\n\n")[1].splitlines()[:3],
+                         ["- 200: The items", "  (array of objects)", "  - Name (string, required): Shown to buyers"])
+        self.assertIn("- id (path, integer, required)", apispec.endpoint(SPEC, "DELETE", "/old/{id}"))
+        self.assertEqual(apispec.describe({"type": "array", "items": {"$ref": "#/definitions/Item"}}, SPEC), "array of object")
+        self.assertIsNone(apispec.endpoint(SPEC, "GET", "/missing"))
+
+    def test_openapi_3_request_body(self):
+        spec = {"openapi": "3.0.0", "info": {"title": "X"}, "components": {"schemas": {"Pet": {"properties": {"name": {"type": "string"}}}}},
+                "paths": {"/pets": {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}},
+                                             "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}}}}}}}
+        self.assertEqual(apispec.endpoint(spec, "POST", "/pets"), "## POST /pets\n\n### Request body\n\n- name (string)\n\n### Responses\n\n- 200: OK\n  - name (string)")
+
+    def test_docs_page_reads_its_spec(self):
+        page = {"url": "https://docs.example/apidoc/?page=1", "title": "Shop docs", "text": "", "spec": "https://docs.example/spec.json"}
+        loaded = []
+        sources.specs.clear()
+
+        def load(session, deadline, method, address, data=None, headers=None, limit=None):
+            loaded.append(address)
+            return address, "application/json", "utf-8", json.dumps(SPEC).encode(), False
+
+        with mock.patch.object(fetch, "fetch", lambda address, timeout=None: page), mock.patch.object(fetch, "load", load):
+            index = sources.read("https://docs.example/apidoc/?page=1")
+            one = sources.read("https://docs.example/apidoc/?page=1#POST%20/items/")
+            missing = sources.read("https://docs.example/apidoc/?page=1#GET /nope")
+        self.assertEqual(loaded, ["https://docs.example/spec.json"], "the spec is downloaded once")
+        self.assertEqual((index["title"], index["note"]), ("Shop docs", "Read from the API spec at https://docs.example/spec.json"))
+        self.assertIn("- POST /items/: Create an item.", index["text"])
+        self.assertEqual(one["url"], "https://docs.example/apidoc/?page=1#POST /items/")
+        self.assertTrue(one["text"].startswith("## POST /items/\nCreate an item."))
+        self.assertTrue(missing["text"].startswith("This API has no endpoint GET /nope.\n\nAPI: Shop API"))
+
+    def test_spec_fetched_directly_is_shown_as_an_index(self):
+        page = {"url": "https://docs.example/spec.json", "title": "", "text": json.dumps(SPEC)}
+        with mock.patch.object(fetch, "fetch", lambda address, timeout=None: page):
+            self.assertTrue(sources.read("https://docs.example/spec.json")["text"].startswith("API: Shop API"))
+        page = {"url": "https://x.example/data.json", "title": "", "text": '{"a": 1}'}
+        with mock.patch.object(fetch, "fetch", lambda address, timeout=None: page):
+            self.assertEqual(sources.read("https://x.example/data.json"), page, "other JSON is left as it is")
+
+
 BOT_CHECK = (b'<form method="GET" action="/checked"><input type="hidden" name="solution"></form><script>document.cookie = "passed=1";'
          b'document.addEventListener("DOMContentLoaded", async () => { const form = document.forms[0];'
          b'form.elements.namedItem("solution").value = await (async (e) => e + e)("ab"); form.requestSubmit() })</script>')
@@ -504,6 +605,10 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.answer(403 if "Safari" in agent else 200)
         elif path == "/long":
             self.answer(200, b"<title>Long</title><p>" + b"word " * 2000 + b"</p><p>The end</p>")
+        elif path == "/docs":
+            self.answer(200, b"<title>Docs</title><redoc spec-url='./spec.json'></redoc><script src='redoc.js'></script>")
+        elif path == "/swagger":
+            self.answer(200, b'<title>Swagger UI</title><div id="swagger-ui"></div><script src="./swagger-ui-bundle.js"></script><script src="./swagger-initializer.js"></script>')
         elif path == "/paper.pdf":
             self.answer(200, PAPER, kind="application/pdf")
         elif path == "/download":
@@ -618,6 +723,15 @@ class Fetching(unittest.TestCase):
         self.assertEqual(page["title"], "Long")
         self.assertNotIn("The end", page["text"])
         self.assertNotIn("truncated", fetch.fetch(self.base + "/long"), "a page that fits isn't marked")
+
+    def test_api_docs_page_points_to_its_spec(self):
+        with mock.patch.object(fetch, "run_scripts") as solver:
+            page = fetch.fetch(self.base + "/docs")
+        self.assertEqual(page["spec"], self.base + "/spec.json")
+        with mock.patch.object(fetch, "run_scripts") as solver:
+            page = fetch.fetch(self.base + "/swagger")
+        self.assertEqual(page["spec_script"], self.base + "/swagger-initializer.js")
+        solver.assert_not_called()
 
     def test_pdf(self):
         page = fetch.fetch(self.base + "/paper.pdf")

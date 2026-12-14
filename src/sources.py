@@ -10,17 +10,20 @@ through fetch.load, so the same public-address checks apply.
 Optional environment variables: EXA_API_KEY, OPENALEX_API_KEY, STACKEXCHANGE_KEY.
 """
 
-import difflib
 import datetime
+import difflib
 import json
 import os
 import re
 import time
-from urllib.parse import quote, urlsplit
+import threading
+from collections import OrderedDict
+from urllib.parse import quote, unquote, urldefrag, urlsplit
 
 import lxml.etree
 from curl_cffi import requests
 
+import apispec
 import fetch
 
 # Seconds for each API request, and for each free copy of a paper that is tried. Europe PMC takes up
@@ -33,6 +36,9 @@ PAPER_SECONDS = 75
 AGENT = "sharp-search (+https://github.com/Vchandrapati/sharp-search)"
 COPIES = 3
 STORED_SECONDS = 30
+# API specs can run to many MB. The last few are kept, for looking up one endpoint after another.
+MAX_SPEC_BYTES = 20 << 20
+KEPT_SPECS = 4
 # Less text than this from a free copy is a landing page, not the paper.
 FULL_TEXT = 3000
 MAX_AUTHORS = 10
@@ -48,6 +54,11 @@ FINAL = ("not a public address", "not an http(s) URL", "could not resolve", "not
 
 def read(address):
     """The page at `address` as {"url", "title", "text"}, with "note" when it was read another way than fetching it."""
+    # "#GET /path" after API docs' address asks for that one endpoint.
+    base, fragment = urldefrag(address)
+    wanted = re.fullmatch(r"(get|put|post|delete|options|head|patch|trace)\s+(/\S*)", unquote(fragment).strip(), re.I)
+    if wanted:
+        address = base
     for route in (stack_exchange, arxiv_html):
         try:
             page = route(address)
@@ -56,7 +67,12 @@ def read(address):
         if page:
             return page
     try:
-        return fetch.fetch(address)
+        page = fetch.fetch(address)
+        try:
+            docs = api_docs(address, page, wanted)
+        except fetch.Unreadable:
+            docs = None
+        return docs or page
     except fetch.Unreadable as error:
         if any(final in str(error) for final in FINAL):
             raise
@@ -165,6 +181,51 @@ def arxiv_html(address):
     if len(page["text"]) < FULL_TEXT or "HTML is not available" in page["text"][:2000]:
         return None
     return {**page, "note": f"Read arXiv's HTML version of {address}"}
+
+
+# MARK: API docs
+
+specs = OrderedDict()
+specs_lock = threading.Lock()
+
+
+def api_docs(address, page, wanted=None):
+    """The index of an API spec, or one endpoint, when the page is API docs that load a spec or is a spec itself."""
+    source = page.get("spec")
+    if not source and page.get("spec_script"):
+        with requests.Session(impersonate="safari") as session:
+            _, _, charset, script, _ = fetch.load(session, time.monotonic() + API_SECONDS, "GET", page["spec_script"])
+        source = apispec.find_in_script(script.decode(charset or "utf-8", errors="replace"), page["url"])
+    if source:
+        spec = load_spec(source)
+    else:
+        source = page["url"]
+        spec = apispec.parse(page["text"]) if page["text"][:1] in "{[" or re.match(r"\s*(openapi|swagger)\s*:", page["text"]) else None
+    if not spec:
+        return None
+    title = page.get("title") or apispec.clip((spec.get("info") or {}).get("title") or "", 200)
+    if wanted:
+        method, path = wanted[1].upper(), wanted[2]
+        text = apispec.endpoint(spec, method, path) or f"This API has no endpoint {method} {path}.\n\n" + apispec.index(spec, address)
+        return {"url": f"{address}#{method} {path}", "title": title, "text": text, "note": f"Read from the API spec at {source}"}
+    return {"url": address, "title": title, "text": apispec.index(spec, address), "note": f"Read from the API spec at {source}"}
+
+
+def load_spec(address):
+    with specs_lock:
+        if address in specs:
+            specs.move_to_end(address)
+            return specs[address]
+    # Docs sites are often behind the same bot checks as their pages.
+    with requests.Session(impersonate="safari") as session:
+        _, _, charset, body, _ = fetch.load(session, time.monotonic() + STORED_SECONDS, "GET", address, limit=MAX_SPEC_BYTES)
+    spec = apispec.parse(body.decode(charset or "utf-8", errors="replace"))
+    if spec:
+        with specs_lock:
+            specs[address] = spec
+            while len(specs) > KEPT_SPECS:
+                specs.popitem(last=False)
+    return spec
 
 
 # MARK: Stored copies

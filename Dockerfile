@@ -19,6 +19,6 @@ LABEL io.modelcontextprotocol.server.name="io.github.Vchandrapati/sharp-search"
 COPY --from=challenge /build/challenge /app/challenge
 COPY --chown=searxng:searxng searxng/settings.yml /etc/searxng/settings.yml
 COPY --from=deps /deps /app/deps
-COPY src/server.py src/fetch.py src/pdftext.py src/sources.py /app/
+COPY src/server.py src/fetch.py src/pdftext.py src/sources.py src/apispec.py /app/
 USER searxng
 ENTRYPOINT ["/usr/local/searxng/.venv/bin/python", "/app/server.py"]

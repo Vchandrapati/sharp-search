@@ -22,6 +22,8 @@ import lxml.html
 from curl_cffi import CurlOpt, requests
 from curl_cffi._wrapper import ffi, lib
 
+import apispec
+
 MAX_BYTES = 2 << 20
 MAX_REDIRECTS = 5
 # Seconds for a whole fetch, not for each request.
@@ -258,8 +260,8 @@ def pin(session, address):
     session.curl_options = {CurlOpt.CONNECT_TO: ffi.gc(pinned, lib.curl_slist_free_all)}
 
 
-def load(session, deadline, method, address, data=None, headers=None):
-    """Redirects are followed here, not by curl, so that each target is checked."""
+def load(session, deadline, method, address, data=None, headers=None, limit=None):
+    """Redirects are followed here, not by curl, so that each target is checked. `limit` overrides MAX_BYTES for a text body."""
     for _ in range(MAX_REDIRECTS + 1):
         pin(session, address)
         # The timeout argument only limits connecting and stalling, so a slow steady response
@@ -286,9 +288,9 @@ def load(session, deadline, method, address, data=None, headers=None):
         kind = response.headers.get("content-type", "text/html").split(";")[0].strip().lower()
         # Some servers send PDFs as a generic download; the body's first bytes tell.
         maybe_pdf = kind in PDF_KINDS or kind in GENERIC_KINDS
-        if not (maybe_pdf or kind.startswith("text/") or kind.endswith(("json", "xml", "javascript"))):
+        if not (maybe_pdf or kind.startswith("text/") or kind.endswith(("json", "xml", "javascript", "yaml"))):
             raise Unreadable(f"not a text page: {kind}")
-        limit = MAX_PDF_BYTES if maybe_pdf else MAX_BYTES
+        limit = MAX_PDF_BYTES if maybe_pdf else (limit or MAX_BYTES)
         body = bytearray()
         truncated = False
         for chunk in response.iter_content():
@@ -382,8 +384,9 @@ def fetch_in(session, address, deadline):
                 raise
             title, text = "", ""
         scripted = b"<script" in body.lower()
-        # A cut-off page is a real page: a bot check is far smaller than MAX_BYTES.
-        if text or truncated or sent_on == ROUNDS or not scripted:
+        # A cut-off page is a real page: a bot check is far smaller than MAX_BYTES. API docs that load a
+        # spec aren't bot checks either.
+        if text or truncated or sent_on == ROUNDS or not scripted or docs_link(body, charset, url):
             break
         request = challenge(session, url, body.decode(charset or "utf-8", errors="replace"))
         if request is None:
@@ -392,7 +395,22 @@ def fetch_in(session, address, deadline):
         shown = shown or url
     sparse = not truncated and scripted and len(text) < SPARSE and links(body) < SPARSE_LINKS
     page.update(title=title, text=text)
+    # API docs that load their content from a spec show next to no text. sources.py reads the spec.
+    if len(text) < 2 * SPARSE and (link := docs_link(body, charset, url)):
+        page.update([link])
+        sparse = False
     return page, sparse
+
+
+def docs_link(body, charset, url):
+    """("spec", address) for API docs that load a spec, ("spec_script", address) for Swagger UI that names its
+    spec in a settings script, or None."""
+    html = body.decode(charset or "utf-8", errors="replace")
+    if spec := apispec.find(html, url):
+        return "spec", spec
+    if script := apispec.initializer(html, url):
+        return "spec_script", script
+    return None
 
 
 # MARK: Fallbacks
