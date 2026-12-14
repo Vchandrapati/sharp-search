@@ -32,7 +32,13 @@ DEFAULT_LIMIT = 8
 MAX_LIMIT = 20
 MAX_SNIPPET = 500
 PAGE_CHARACTERS = 40000
+MIN_PAGE_CHARACTERS = 1000
 KEPT_PAGES = 16
+TIME_RANGES = ("day", "week", "month", "year")
+CATEGORIES = ("general", "news", "science", "it")
+LANGUAGE = re.compile(r"all|auto|[a-z]{2,3}(-[A-Za-z]{2})?")
+MAX_PAGE = 10
+SCIENCE_SECONDS = 10
 # Concurrent tool calls. SearXNG idles at about 140 MB, and a fetch uses up to 75 MB.
 WORK = threading.BoundedSemaphore(4)
 MAX_BODY = 1 << 20
@@ -46,6 +52,10 @@ TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
                 "limit": {"type": "number", "description": f"Maximum number of results (default {DEFAULT_LIMIT}, at most {MAX_LIMIT})"},
+                "category": {"type": "string", "enum": list(CATEGORIES), "description": "science searches papers (default general)"},
+                "time_range": {"type": "string", "enum": list(TIME_RANGES), "description": "Only results from the last day, week, month or year"},
+                "language": {"type": "string", "description": "Language code such as en or de-DE (default all)"},
+                "page": {"type": "number", "description": "Results page, for more results (default 1)"},
             },
             "required": ["query"],
         },
@@ -60,6 +70,7 @@ TOOLS = [
                 "url": {"type": "string", "description": "http or https URL"},
                 "offset": {"type": "number", "description": "Character offset to start from (default 0)"},
                 "snapshot": {"type": "string", "description": "Snapshot from the previous chunk, needed with an offset"},
+                "max_chars": {"type": "number", "description": f"Characters per chunk ({MIN_PAGE_CHARACTERS} to {PAGE_CHARACTERS}, default {PAGE_CHARACTERS})"},
             },
             "required": ["url"],
         },
@@ -101,9 +112,9 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
 searxng_opener = urllib.request.build_opener(NoRedirects)
 
 
-def searxng(query):
+def searxng(query, options=None):
     start_engine()
-    address = f"http://127.0.0.1:{SEARXNG_PORT}/search?" + urllib.parse.urlencode({"q": query, "format": "json"})
+    address = f"http://127.0.0.1:{SEARXNG_PORT}/search?" + urllib.parse.urlencode({"q": query, "format": "json", **(options or {})})
     # SearXNG takes a few seconds to start listening.
     deadline = time.monotonic() + 30
     while True:
@@ -146,7 +157,9 @@ def search_text(body, limit):
     results = [item for item in answer["results"] if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]]
     for rank, item in enumerate(results[:limit], 1):
         title, snippet = clean(item.get("title")), clean(item.get("content"))
-        blocks.append("\n".join([f"{rank}. {title or item['url']}", f"   {item['url']}"] + ([f"   {snippet}"] if snippet else [])))
+        published = item.get("publishedDate") if isinstance(item.get("publishedDate"), str) else ""
+        lines = [f"{rank}. {title or item['url']}", f"   {item['url']}"] + ([f"   Published {published[:10]}"] if re.match(r"\d{4}-\d\d-\d\d", published) else [])
+        blocks.append("\n".join(lines + ([f"   {snippet}"] if snippet else [])))
     if blocks:
         return untrusted("\n\n".join(blocks))
     silent = [": ".join(map(str, pair)) for pair in answer.get("unresponsive_engines") or [] if isinstance(pair, list) and pair]
@@ -159,7 +172,7 @@ pages = OrderedDict()
 pages_lock = threading.Lock()
 
 
-def page_part(address, offset, snapshot=None):
+def page_part(address, offset, snapshot=None, size=PAGE_CHARACTERS):
     """A chunk of a page. Later chunks come from the snapshot the first chunk saved, so they all come from one download."""
     if snapshot is not None:
         with pages_lock:
@@ -174,7 +187,7 @@ def page_part(address, offset, snapshot=None):
         page = sources.read(address)
     text = page["text"]
     start = min(max(0, offset), len(text))
-    end = min(len(text), start + PAGE_CHARACTERS)
+    end = min(len(text), start + size)
     part = text[start:end] or ("(offset is past the end of the page)" if start > 0 else "(the page has no text)")
     if start == 0:
         part = (f"# {page['title']}\n" if page["title"] else "") + f"{page['url']}\n\n{part}"
@@ -196,6 +209,30 @@ def page_part(address, offset, snapshot=None):
     return part
 
 
+def search_options(arguments):
+    """SearXNG's parameters for the search tool's options. Only options that are given are sent."""
+    options = {}
+    choices = {"category": ("categories", CATEGORIES), "time_range": ("time_range", TIME_RANGES)}
+    for name, (parameter, allowed) in choices.items():
+        value = arguments.get(name)
+        if value is not None:
+            if value not in allowed:
+                raise ToolError(f"{name} must be one of: {', '.join(allowed)}")
+            options[parameter] = value
+    # Some scholarly engines take 20 seconds or more. Engines slower than this are left out of the results.
+    if options.get("categories") == "science":
+        options["timeout_limit"] = SCIENCE_SECONDS
+    language = arguments.get("language")
+    if language is not None:
+        if not isinstance(language, str) or not LANGUAGE.fullmatch(language.strip()):
+            raise ToolError("language must be a code such as en or de-DE, or all")
+        options["language"] = language.strip()
+    page = number(arguments.get("page"), 1)
+    if page > 1:
+        options["pageno"] = min(page, MAX_PAGE)
+    return options
+
+
 # MARK: The protocol
 
 
@@ -208,10 +245,11 @@ def call_tool(name, arguments):
         query = arguments.get("query").strip() if isinstance(arguments.get("query"), str) else ""
         if not query:
             raise ToolError("The query is empty")
-        return search_text(searxng(query), max(1, min(number(arguments.get("limit"), DEFAULT_LIMIT), MAX_LIMIT)))
+        return search_text(searxng(query, search_options(arguments)), max(1, min(number(arguments.get("limit"), DEFAULT_LIMIT), MAX_LIMIT)))
     if name == "fetch":
         address = arguments.get("url").strip() if isinstance(arguments.get("url"), str) else ""
-        return page_part(address, number(arguments.get("offset"), 0), arguments.get("snapshot"))
+        size = max(MIN_PAGE_CHARACTERS, min(number(arguments.get("max_chars"), PAGE_CHARACTERS), PAGE_CHARACTERS))
+        return page_part(address, number(arguments.get("offset"), 0), arguments.get("snapshot"), size)
     raise ToolError(f"Unknown tool: {name}")
 
 

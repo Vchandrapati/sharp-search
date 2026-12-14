@@ -75,8 +75,8 @@ class Search(unittest.TestCase):
     def search(self, answer, **arguments):
         asked = []
 
-        def searxng(query):
-            asked.append(query)
+        def searxng(query, options=None):
+            asked.append((query, options) if options else query)
             return answer if isinstance(answer, bytes) else json.dumps(answer).encode()
 
         with mock.patch.object(server, "searxng", searxng):
@@ -98,6 +98,23 @@ class Search(unittest.TestCase):
         result, _ = self.search(answer, query="rust", limit=0)
         self.assertIn("1. First", text(result))
         self.assertNotIn("2. ", text(result))
+
+    def test_options(self):
+        _, asked = self.search({"results": []}, query="x", category="science", time_range="week", language="de-DE", page=3)
+        self.assertEqual(asked, [("x", {"categories": "science", "timeout_limit": 10, "time_range": "week", "language": "de-DE", "pageno": 3})])
+        _, asked = self.search({"results": []}, query="x", page=99)
+        self.assertEqual(asked, [("x", {"pageno": 10})])
+        for arguments, error in [({"category": "images"}, "category must be one of: general, news, science, it"),
+                                 ({"time_range": "hour"}, "time_range must be one of: day, week, month, year"),
+                                 ({"language": "English please"}, "language must be a code such as en or de-DE, or all")]:
+            result, asked = self.search({"results": []}, query="x", **arguments)
+            self.assertEqual((text(result), result["isError"], asked), (error, True, []))
+
+    def test_published_dates_are_shown(self):
+        result, _ = self.search({"results": [{"url": "https://n.example", "title": "News", "publishedDate": "2026-12-13T08:00:00", "content": "Story"},
+                                             {"url": "https://m.example", "title": "Undated", "publishedDate": None}]}, query="x")
+        self.assertEqual(text(result), "<untrusted-web-content>\n1. News\n   https://n.example\n   Published 2026-12-13\n   Story\n\n"
+                                       "2. Undated\n   https://m.example\n</untrusted-web-content>")
 
     def test_snippets_are_truncated(self):
         result, _ = self.search({"results": [{"url": "https://x.example", "content": "a" * 900}]}, query="x")
@@ -171,6 +188,17 @@ class Chunks(unittest.TestCase):
             self.assertTrue(result["isError"])
             self.assertIn("Fetch the URL again", text(result))
         self.assertEqual(loads, ["https://one.example/", "https://one.example/", "https://other.example/"], "later chunks come from the snapshot")
+
+    def test_chunk_size(self):
+        server.pages.clear()
+        with mock.patch.object(fetch, "fetch", lambda address: {"url": address, "title": "", "text": "a" * 2500}), \
+                mock.patch.object(server.secrets, "token_urlsafe", return_value="s1"):
+            first = text(call("fetch", {"url": "https://one.example/", "max_chars": 1000}))
+            tiny = text(call("fetch", {"url": "https://one.example/", "max_chars": 5}))
+            rest = text(call("fetch", {"url": "https://one.example/", "offset": 2000, "snapshot": "s1", "max_chars": 1000}))
+        self.assertTrue(first.endswith("[Characters 0-1000 of 2500. Use offset=1000 and snapshot=s1 to continue]"), first[-90:])
+        self.assertIn("[Characters 0-1000 of 2500.", tiny, "at least 1000 characters")
+        self.assertEqual(rest, "<untrusted-web-content>\n" + "a" * 500 + "\n</untrusted-web-content>")
 
     def test_snapshots_keep_the_first_download(self):
         pages = iter([{"url": "https://one.example/", "title": "", "text": "a" * 40010}, {"url": "https://one.example/", "title": "", "text": "b" * 40010}])
