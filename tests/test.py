@@ -12,6 +12,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import fetch
+import pdftext
 import server
 
 
@@ -21,6 +22,32 @@ def call(name, arguments):
 
 def text(result):
     return result["content"][0]["text"]
+
+
+def make_pdf(pages, title=None):
+    """A small valid PDF with one line of text on each page."""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", None, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    kids = []
+    for line in pages:
+        stream = b"BT /F1 12 Tf 72 720 Td (" + line.encode("latin-1") + b") Tj ET" if line else b""
+        objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>" % len(objects))
+        kids.append(b"%d 0 R" % len(objects))
+    objects[1] = b"<< /Type /Pages /Kids [" + b" ".join(kids) + b"] /Count %d >>" % len(pages)
+    if title:
+        objects.append(b"<< /Title (" + title.encode("latin-1") + b") >>")
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    start = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1) + b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    info = b" /Info %d 0 R" % len(objects) if title else b""
+    out += b"trailer\n<< /Size %d /Root 1 0 R%s >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, info, start)
+    return bytes(out)
+
+
+PAPER = make_pdf(["Attention is all you need", "Results: hyph-", "enated words join"], title="A  Paper")
 
 
 class Protocol(unittest.TestCase):
@@ -201,6 +228,28 @@ class Markdown(unittest.TestCase):
         self.assertEqual(fetch.page_text(body, "https://site.test/", "utf-8")[1], "Shop\n\n# Board\n\nPrice 10")
 
 
+class Pdf(unittest.TestCase):
+    def test_pages_and_hyphens(self):
+        result = fetch.pdf_text(make_pdf(["First line", "", "Third"]))
+        self.assertEqual(result, {"title": "", "text": "[Page 1]\n\nFirst line\n\n[Page 3]\n\nThird"})
+        self.assertEqual(pdftext.tidy("hyph-\nenated  \n\n\n\nnext"), "hyphenated\n\nnext")
+
+    def test_unreadable_pdfs(self):
+        with self.assertRaisesRegex(fetch.Unreadable, "the PDF could not be read"):
+            fetch.pdf_text(b"%PDF-1.4\nnot really a pdf")
+        with self.assertRaisesRegex(fetch.Unreadable, "it may be scanned images"):
+            fetch.pdf_text(make_pdf([""]))
+
+    def test_pages_past_the_limit_are_left_out(self):
+        with mock.patch.object(pdftext, "MAX_PAGES", 2):
+            result = pdftext.extract(make_pdf(["a", "b", "c"]))
+        self.assertEqual(result["text"], "[Page 1]\n\na\n\n[Page 2]\n\nb\n\n[Pages 3-3 left out]")
+
+    def test_time_is_limited(self):
+        with mock.patch.object(fetch, "PDF_SECONDS", 0.001), self.assertRaisesRegex(fetch.Unreadable, "took too long"):
+            fetch.pdf_text(PAPER)
+
+
 BOT_CHECK = (b'<form method="GET" action="/checked"><input type="hidden" name="solution"></form><script>document.cookie = "passed=1";'
          b'document.addEventListener("DOMContentLoaded", async () => { const form = document.forms[0];'
          b'form.elements.namedItem("solution").value = await (async (e) => e + e)("ab"); form.requestSubmit() })</script>')
@@ -282,6 +331,12 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.answer(403 if "Safari" in agent else 200)
         elif path == "/long":
             self.answer(200, b"<title>Long</title><p>" + b"word " * 2000 + b"</p><p>The end</p>")
+        elif path == "/paper.pdf":
+            self.answer(200, PAPER, kind="application/pdf")
+        elif path == "/download":
+            self.answer(200, PAPER, kind="application/octet-stream")
+        elif path == "/blob":
+            self.answer(200, b"\x00\x01binary", kind="application/octet-stream")
         elif path == "/picture":
             self.answer(200, b"\x89PNG", kind="image/png")
         elif path == "/search":
@@ -390,6 +445,16 @@ class Fetching(unittest.TestCase):
         self.assertEqual(page["title"], "Long")
         self.assertNotIn("The end", page["text"])
         self.assertNotIn("truncated", fetch.fetch(self.base + "/long"), "a page that fits isn't marked")
+
+    def test_pdf(self):
+        page = fetch.fetch(self.base + "/paper.pdf")
+        self.assertEqual((page["url"], page["title"]), (self.base + "/paper.pdf", "A Paper"))
+        self.assertEqual(page["text"], "[Page 1]\n\nAttention is all you need\n\n[Page 2]\n\nResults: hyph-\n\n[Page 3]\n\nenated words join")
+        self.assertEqual(fetch.fetch(self.base + "/download")["text"], page["text"], "a PDF sent as a generic download is read too")
+        with self.assertRaisesRegex(fetch.Unreadable, "not a text page: application/octet-stream"):
+            fetch.fetch(self.base + "/blob")
+        with mock.patch.object(fetch, "MAX_PDF_BYTES", 100), self.assertRaisesRegex(fetch.Unreadable, "the PDF is larger than 0 MB"):
+            fetch.fetch(self.base + "/paper.pdf")
 
     def test_unreadable(self):
         with self.assertRaisesRegex(fetch.Unreadable, "HTTP 404"):

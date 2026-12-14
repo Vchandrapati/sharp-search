@@ -37,6 +37,14 @@ CHALLENGE_SECONDS = 10
 # RLIMIT_DATA for challenge.mjs. It reserves about 370 MB at start, so this leaves it about 400 MB.
 CHALLENGE_KB = 768 << 10
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# PDFs are read by pdftext.py, with a larger download limit than pages: papers often run to several MB.
+PDF_READER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdftext.py")
+PDF_KINDS = {"application/pdf", "application/x-pdf"}
+GENERIC_KINDS = {"application/octet-stream", "binary/octet-stream", "application/download", "application/force-download"}
+MAX_PDF_BYTES = 20 << 20
+PDF_SECONDS = 30
+# RLIMIT_DATA for pdftext.py.
+PDF_KB = 1 << 20
 
 DROPPED = {
     "script", "style", "noscript", "svg", "canvas", "iframe", "object", "head", "nav", "footer", "aside", "button", "select", "textarea",
@@ -276,17 +284,26 @@ def load(session, deadline, method, address, data=None, headers=None):
         if response.status_code >= 400:
             raise Unreadable(f"could not load the page: HTTP {response.status_code}")
         kind = response.headers.get("content-type", "text/html").split(";")[0].strip().lower()
-        if not (kind.startswith("text/") or kind.endswith(("json", "xml", "javascript"))):
+        # Some servers send PDFs as a generic download; the body's first bytes tell.
+        maybe_pdf = kind in PDF_KINDS or kind in GENERIC_KINDS
+        if not (maybe_pdf or kind.startswith("text/") or kind.endswith(("json", "xml", "javascript"))):
             raise Unreadable(f"not a text page: {kind}")
+        limit = MAX_PDF_BYTES if maybe_pdf else MAX_BYTES
         body = bytearray()
         truncated = False
         for chunk in response.iter_content():
-            room = MAX_BYTES - len(body)
+            room = limit - len(body)
             body.extend(chunk[:room])
             if len(chunk) > room:
                 truncated = True
                 break
         body = bytes(body)
+        if maybe_pdf:
+            if b"%PDF-" not in body[:1024]:
+                raise Unreadable(f"not a text page: {kind}")
+            if truncated:
+                raise Unreadable(f"the PDF is larger than {MAX_PDF_BYTES >> 20} MB")
+            kind = "application/pdf"
         check_blocked(response.status_code, body)
     except Unreadable:
         raise
@@ -295,6 +312,23 @@ def load(session, deadline, method, address, data=None, headers=None):
     finally:
         response.close()
     return address, kind, charset_of(response, body), body, truncated
+
+
+def pdf_text(body):
+    """The title and text of a PDF, read by pdftext.py in its own process with a time and memory limit."""
+    command = ["/bin/sh", "-c", f'ulimit -d {PDF_KB} && exec "$0" -I "$1"', sys.executable, PDF_READER]
+    try:
+        answer = subprocess.run(command, input=body, capture_output=True, timeout=PDF_SECONDS, check=True)
+        result = json.loads(answer.stdout)
+    except subprocess.TimeoutExpired:
+        raise Unreadable("the PDF took too long to read")
+    except Exception:
+        raise Unreadable("the PDF could not be read")
+    if not isinstance(result, dict) or result.get("error"):
+        raise Unreadable(str(result.get("error")) if isinstance(result, dict) else "the PDF could not be read")
+    if not result.get("text"):
+        raise Unreadable("the PDF has no text to extract: it may be scanned images")
+    return {"title": result.get("title") or "", "text": result["text"]}
 
 
 def run_scripts(address, html):
@@ -331,6 +365,9 @@ def fetch_in(session, address, deadline):
     for sent_on in range(ROUNDS + 1):
         url, kind, charset, body, truncated = load(session, deadline, *request)
         page = {"url": shown or url, "title": ""}
+        if kind == "application/pdf":
+            page.update(pdf_text(body))
+            return page, False
         # The page goes on past MAX_BYTES, so the agent is told that the end is missing.
         if truncated:
             page["truncated"] = True

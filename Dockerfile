@@ -10,10 +10,15 @@ RUN case "$TARGETARCH" in \
  && deno install --frozen \
  && deno compile --frozen --no-prompt --target "$target" --allow-env=WS_NO_BUFFER_UTIL,WS_NO_UTF_8_VALIDATE --output challenge challenge.mjs
 
+# pypdf is pure Python, so one copy serves every architecture. The SearXNG image has no pip.
+FROM --platform=$BUILDPLATFORM python:3.14-slim AS deps
+RUN pip install --no-cache-dir --target /deps pypdf==7.3.1
+
 FROM searxng/searxng:2026.11.23-a7163d091
 LABEL io.modelcontextprotocol.server.name="io.github.Vchandrapati/sharp-search"
 COPY --from=challenge /build/challenge /app/challenge
 COPY --chown=searxng:searxng searxng/settings.yml /etc/searxng/settings.yml
-COPY src/server.py src/fetch.py /app/
+COPY --from=deps /deps /app/deps
+COPY src/server.py src/fetch.py src/pdftext.py /app/
 USER searxng
 ENTRYPOINT ["/usr/local/searxng/.venv/bin/python", "/app/server.py"]
