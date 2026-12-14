@@ -8,12 +8,14 @@ import socket
 import threading
 import time
 import unittest
+import zipfile
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import apispec
 import base64
 import fetch
+import office
 import pdftext
 import server
 import sources
@@ -53,6 +55,49 @@ def make_pdf(pages, title=None):
     info = b" /Info %d 0 R" % len(objects) if title else b""
     out += b"trailer\n<< /Size %d /Root 1 0 R%s >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, info, start)
     return bytes(out)
+
+
+def make_zip(files):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return data.getvalue()
+
+
+WORD_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+DOCX = make_zip({
+    "word/document.xml": f'<w:document {WORD_NS}><w:body>'
+                         '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Report</w:t></w:r></w:p>'
+                         '<w:p><w:r><w:t xml:space="preserve">Sales </w:t></w:r><w:r><w:t>rose.</w:t></w:r></w:p>'
+                         '<w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>First point</w:t></w:r></w:p>'
+                         '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Q</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Total</w:t></w:r></w:p></w:tc></w:tr>'
+                         '<w:tr><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>10</w:t></w:r></w:p><w:p><w:r><w:t>units</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+                         '</w:body></w:document>',
+    "docProps/core.xml": '<cp:coreProperties xmlns:cp="x" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Q1  report</dc:title></cp:coreProperties>',
+})
+DRAWING_NS = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+PPTX = make_zip({
+    "ppt/presentation.xml": "<p/>",
+    "ppt/slides/slide10.xml": f"<s {DRAWING_NS}><a:p><a:r><a:t>Tenth</a:t></a:r></a:p></s>",
+    "ppt/slides/slide2.xml": f"<s {DRAWING_NS}><a:p><a:r><a:t>Plan</a:t></a:r></a:p><a:p><a:r><a:t>Ship it</a:t></a:r></a:p></s>",
+})
+SHEET_NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+XLSX = make_zip({
+    "xl/workbook.xml": f'<workbook {SHEET_NS}><sheets><sheet name="Prices" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+    "xl/sharedStrings.xml": f'<sst {SHEET_NS}><si><t>Item</t></si><si><t>Cost</t></si><si><t>Tea</t></si></sst>',
+    "xl/worksheets/sheet1.xml": f'<worksheet {SHEET_NS}><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row>'
+                                '<row><c r="A2" t="s"><v>2</v></c><c r="C2"><v>4.5</v></c></row></sheetData></worksheet>',
+})
+EPUB = make_zip({
+    "mimetype": "application/epub+zip",
+    "META-INF/container.xml": '<container><rootfiles><rootfile full-path="OEBPS/book.opf"/></rootfiles></container>',
+    "OEBPS/book.opf": '<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>A Book</dc:title></metadata>'
+                      '<manifest><item id="c2" href="text/two.xhtml"/><item id="c1" href="text/one.xhtml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>',
+    "OEBPS/text/one.xhtml": "<html><body><h1>Chapter 1</h1><p>It began.</p></body></html>",
+    "OEBPS/text/two.xhtml": "<html><body><h1>Chapter 2</h1><p>It ended.</p></body></html>",
+})
 
 
 PAPER = make_pdf(["Attention is all you need", "Results: hyph-", "enated words join"], title="A  Paper")
@@ -721,6 +766,10 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.answer(200, PAPER, kind="application/pdf")
         elif path == "/download":
             self.answer(200, PAPER, kind="application/octet-stream")
+        elif path == "/report.docx":
+            self.answer(200, DOCX, kind="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        elif path == "/slides":
+            self.answer(200, PPTX, kind="application/octet-stream")
         elif path == "/blob":
             self.answer(200, b"\x00\x01binary", kind="application/octet-stream")
         elif path == "/busy":
@@ -863,7 +912,7 @@ class Fetching(unittest.TestCase):
         self.assertEqual(fetch.fetch(self.base + "/download")["text"], page["text"], "a PDF sent as a generic download is read too")
         with self.assertRaisesRegex(fetch.Unreadable, "not a text page: application/octet-stream"):
             fetch.fetch(self.base + "/blob")
-        with mock.patch.object(fetch, "MAX_PDF_BYTES", 100), self.assertRaisesRegex(fetch.Unreadable, "the PDF is larger than 0 MB"):
+        with mock.patch.object(fetch, "MAX_FILE_BYTES", 100), self.assertRaisesRegex(fetch.Unreadable, "the file is larger than 0 MB"):
             fetch.fetch(self.base + "/paper.pdf")
 
     def test_requests_to_a_site_are_spaced_out(self):
@@ -884,6 +933,19 @@ class Fetching(unittest.TestCase):
             fetch.fetch(self.base + "/page")
         self.assertLess(time.monotonic() - started, 1, "no waiting past the deadline")
         fetch.next_turn.clear()
+
+    def test_office_documents(self):
+        report = fetch.fetch(self.base + "/report.docx")
+        self.assertEqual((report["title"], report["text"]), ("Q1 report", "# Report\n\nSales rose.\n\n- First point\n\n| Q | Total |\n| --- | --- |\n| 1 | 10 units |"))
+        self.assertEqual(fetch.fetch(self.base + "/slides")["text"], "## Slide 1\n\nPlan\nShip it\n\n## Slide 2\n\nTenth", "slides in number order, sent as a generic download")
+        self.assertEqual(office.text(XLSX, "xlsx", None)["text"], "## Prices\n\n| Item |  | Cost |\n| --- | --- | --- |\n| Tea |  | 4.5 |")
+        book = office.text(EPUB, "epub", lambda html: fetch.page_text(html, "https://site.test/", None)[1])
+        self.assertEqual(book, {"title": "A Book", "text": "# Chapter 1\n\nIt began.\n\n# Chapter 2\n\nIt ended."})
+        self.assertEqual([office.kind_of(body) for body in (DOCX, PPTX, XLSX, EPUB, make_zip({"a.txt": "x"}))], ["docx", "pptx", "xlsx", "epub", None])
+
+    def test_zip_that_unpacks_too_far_is_refused(self):
+        with mock.patch.object(office, "MAX_UNPACKED", 100):
+            self.assertIsNone(office.kind_of(DOCX))
 
     def test_unreadable(self):
         with self.assertRaisesRegex(fetch.Unreadable, "HTTP 404"):

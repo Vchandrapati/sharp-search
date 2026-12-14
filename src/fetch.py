@@ -24,6 +24,7 @@ from curl_cffi import CurlOpt, requests
 from curl_cffi._wrapper import ffi, lib
 
 import apispec
+import office
 
 MAX_BYTES = 2 << 20
 MAX_REDIRECTS = 5
@@ -49,11 +50,17 @@ GAP = 0.5
 BACKOFF = 10
 MAX_BACKOFF = 60
 NO_CONNECTION = re.compile(r"curl: \((7|28)\)|Failed to connect|Connection refused|Connection timed out|Could not connect", re.I)
-# PDFs are read by pdftext.py, with a larger download limit than pages: papers often run to several MB.
+# PDFs are read by pdftext.py, and Word, PowerPoint, Excel and EPUB files by office.py, with a larger
+# download limit than pages: papers and documents often run to several MB.
 PDF_READER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdftext.py")
-PDF_KINDS = {"application/pdf", "application/x-pdf"}
-GENERIC_KINDS = {"application/octet-stream", "binary/octet-stream", "application/download", "application/force-download"}
-MAX_PDF_BYTES = 20 << 20
+FILE_KINDS = {
+    "application/pdf", "application/x-pdf", "application/epub+zip",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+GENERIC_KINDS = {"application/octet-stream", "binary/octet-stream", "application/download", "application/force-download", "application/zip"}
+MAX_FILE_BYTES = 20 << 20
 PDF_SECONDS = 30
 # RLIMIT_DATA for pdftext.py.
 PDF_KB = 1 << 20
@@ -455,11 +462,11 @@ def load(session, deadline, method, address, data=None, headers=None, limit=None
         if response.status_code >= 400:
             raise Unreadable(f"could not load the page: HTTP {response.status_code}")
         kind = response.headers.get("content-type", "text/html").split(";")[0].strip().lower()
-        # Some servers send PDFs as a generic download; the body's first bytes tell.
-        maybe_pdf = kind in PDF_KINDS or kind in GENERIC_KINDS
-        if not (maybe_pdf or kind.startswith("text/") or kind.endswith(("json", "xml", "javascript", "yaml"))):
+        # Some servers send files as a generic download; the body's first bytes tell.
+        maybe_file = kind in FILE_KINDS or kind in GENERIC_KINDS
+        if not (maybe_file or kind.startswith("text/") or kind.endswith(("json", "xml", "javascript", "yaml"))):
             raise Unreadable(f"not a text page: {kind}")
-        limit = MAX_PDF_BYTES if maybe_pdf else (limit or MAX_BYTES)
+        limit = MAX_FILE_BYTES if maybe_file else (limit or MAX_BYTES)
         body = bytearray()
         truncated = False
         for chunk in response.iter_content():
@@ -469,12 +476,13 @@ def load(session, deadline, method, address, data=None, headers=None, limit=None
                 truncated = True
                 break
         body = bytes(body)
-        if maybe_pdf:
-            if b"%PDF-" not in body[:1024]:
+        if maybe_file:
+            file_kind = "application/pdf" if b"%PDF-" in body[:1024] else office.kind_of(body) if body[:4] == b"PK\x03\x04" and not truncated else None
+            if truncated and (file_kind or body[:4] == b"PK\x03\x04"):
+                raise Unreadable(f"the file is larger than {MAX_FILE_BYTES >> 20} MB")
+            if not file_kind:
                 raise Unreadable(f"not a text page: {kind}")
-            if truncated:
-                raise Unreadable(f"the PDF is larger than {MAX_PDF_BYTES >> 20} MB")
-            kind = "application/pdf"
+            kind = file_kind
         check_blocked(response.status_code, body)
     except Unreadable:
         raise
@@ -538,6 +546,14 @@ def fetch_in(session, address, deadline):
         page = {"url": shown or url, "title": ""}
         if kind == "application/pdf":
             page.update(pdf_text(body))
+            return page, False
+        if kind in office.KINDS:
+            try:
+                page.update(office.text(body, kind, lambda html: page_text(html, url, None)[1]))
+            except Exception:
+                raise Unreadable(f"the {kind} file could not be read")
+            if not page["text"].strip():
+                raise Unreadable(f"the {kind} file has no text")
             return page, False
         # The page goes on past MAX_BYTES, so the agent is told that the end is missing.
         if truncated:
