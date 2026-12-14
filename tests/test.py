@@ -584,9 +584,11 @@ class Sources(unittest.TestCase):
         xml = (b'<article xmlns:mml="http://www.w3.org/1998/Math/MathML"><front><article-meta><title-group><article-title>Beans</article-title></title-group>'
                b'<abstract><p>Short.</p></abstract></article-meta></front><body><sec><title>Intro</title><p>Drought <xref>[1]</xref> and '
                b'<mml:math alttext="x^2"><mml:mi>x</mml:mi></mml:math> growth.</p><sec><title>Plants</title><list><list-item><p>A</p></list-item>'
-               b'<list-item><p>B</p></list-item></list><fig><label>Figure 1</label><caption><p>Yield</p></caption></fig></sec></sec>'
+               b'<list-item><p>B</p></list-item></list><fig><label>Figure 1</label><caption><p>Yield</p></caption></fig>'
+               b'<table-wrap><label>Table 1</label><caption><p>Sizes</p></caption><table><tr><th>Plant</th><th>cm</th></tr><tr><td>Bean</td><td>40</td></tr></table></table-wrap></sec></sec>'
                b'<ref-list><ref>Citation</ref></ref-list></body></article>')
-        self.assertEqual(sources.jats(xml), ("Beans", "## Abstract\n\nShort.\n\n## Intro\n\nDrought [1] and x^2 growth.\n\n### Plants\n\n- A\n- B\n\n[Figure 1: Yield]"))
+        self.assertEqual(sources.jats(xml), ("Beans", "## Abstract\n\nShort.\n\n## Intro\n\nDrought [1] and $x^2$ growth.\n\n### Plants\n\n- A\n- B\n\n[Figure 1: Yield]\n\n"
+                                         "Table 1\n\nSizes\n\n| Plant | cm |\n| --- | --- |\n| Bean | 40 |"))
 
     def test_note_is_outside_the_page_text(self):
         with mock.patch.object(sources, "read", lambda address: {"url": address, "title": "T", "text": "body", "note": "Read another way"}):

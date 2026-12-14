@@ -46,7 +46,9 @@ ENDPOINT = re.compile(r"(get|put|post|delete|options|head|patch|trace)\s+(/\S*)"
 # Less text than this from a free copy is a landing page, not the paper.
 FULL_TEXT = 3000
 MAX_AUTHORS = 10
-MATHML = "{http://www.w3.org/1998/Math/MathML}math"
+# JATS tags with an HTML equal. Unlisted tags are kept as they are, and their text with them.
+JATS_TAGS = {"sec": "section", "abstract": "section", "body": "div", "list": "ul", "list-item": "li", "table-wrap": "div",
+             "label": "span", "caption": "div", "disp-formula": "p", "ext-link": "a", "italic": "i", "bold": "b"}
 
 DOI = re.compile(r"\b(10\.\d{4,9}/[^\s?#&\"'<>]+)")
 # What follows a DOI in some sites' addresses, and is not part of it.
@@ -525,59 +527,36 @@ def epmc_record(paper):
 
 
 def jats(xml):
-    """The title and text of a JATS XML article, the format of PubMed Central and Europe PMC."""
-    parser = lxml.etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, recover=True)
-    root = lxml.etree.fromstring(xml, parser)
+    """The title and text of a JATS XML article, the format of PubMed Central and Europe PMC. Its tags are
+    renamed to their HTML equals, so fetch's Markdown handles it: headings, lists, tables and MathML."""
+    root = lxml.etree.fromstring(xml, lxml.etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, recover=True))
     if root is None:
         return "", ""
-    for math in list(root.iter(MATHML)):
-        tail = math.tail
-        replacement = math.get("alttext") or ""
-        parent = math.getparent()
-        if parent is not None:
-            previous = math.getprevious()
-            text = replacement + (tail or "")
-            if previous is not None:
-                previous.tail = (previous.tail or "") + text
-            else:
-                parent.text = (parent.text or "") + text
-            parent.remove(math)
-    title = inline(root.find(".//article-meta//article-title"))
-    out = []
-    for summary in root.iterfind(".//article-meta/abstract"):
-        out.append("## Abstract")
-        block(summary, out, 2)
+    for element in root.iter():
+        if isinstance(element.tag, str):
+            link = element.get("{http://www.w3.org/1999/xlink}href")
+            element.tag = element.tag.split("}")[-1]
+            if link and element.tag == "ext-link":
+                element.set("href", link)
+    title = " ".join("".join(root.find(".//article-meta//article-title").itertext()).split()) if root.find(".//article-meta//article-title") is not None else ""
+    for figure in list(root.iter("fig")):
+        label, caption = (" ".join("".join(part.itertext()).split()) if part is not None else "" for part in (figure.find("label"), figure.find("caption")))
+        replacement = lxml.etree.Element("p")
+        replacement.text = f"[{label or 'Figure'}: {caption}]" if caption else ""
+        figure.getparent().replace(figure, replacement)
+    for heading in list(root.iter("title")):
+        heading.tag = f"h{min(sum(1 for _ in heading.iterancestors('sec')) + 1, 6)}"
+    page = lxml.etree.Element("div")
+    for summary in list(root.iterfind(".//article-meta/abstract")):
+        heading = lxml.etree.SubElement(page, "h2")
+        heading.text = "Abstract"
+        page.append(summary)
     body = root.find(".//body")
     if body is not None:
-        block(body, out, 1)
-    return title, "\n\n".join(part for part in out if part.strip())
-
-
-def inline(node):
-    return " ".join("".join(node.itertext()).split()) if node is not None else ""
-
-
-def block(node, out, depth):
-    for child in node:
-        tag = child.tag if isinstance(child.tag, str) else ""
-        if tag == "sec":
-            heading = child.find("title")
-            if heading is not None and inline(heading):
-                out.append("#" * min(depth + 1, 6) + " " + inline(heading))
-            block(child, out, depth + 1)
-        elif tag == "p":
-            out.append(inline(child))
-        elif tag == "list":
-            out.append("\n".join("- " + inline(item) for item in child.iterfind("list-item")))
-        elif tag in ("fig", "table-wrap"):
-            caption = inline(child.find("caption"))
-            label = inline(child.find("label")) or ("Figure" if tag == "fig" else "Table")
-            if caption:
-                out.append(f"[{label}: {caption}]")
-        elif tag == "disp-formula":
-            tex = child.find(".//tex-math")
-            out.append(inline(tex) or inline(child))
-        elif tag in ("title", "label", "ref-list", "ack", "fn-group", "app-group", "glossary"):
-            continue
-        else:
-            block(child, out, depth)
+        for skipped in [element for tag in ("ref-list", "ack", "fn-group", "app-group", "glossary") for element in body.iter(tag)]:
+            skipped.getparent().remove(skipped)
+        page.append(body)
+    for old, new in JATS_TAGS.items():
+        for element in page.iter(old):
+            element.tag = new
+    return title, fetch.page_text(lxml.etree.tostring(page), "https://europepmc.org/", "utf-8")[1]
