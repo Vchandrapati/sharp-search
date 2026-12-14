@@ -42,6 +42,8 @@ DROPPED = {
     "script", "style", "noscript", "svg", "canvas", "iframe", "object", "head", "nav", "footer", "aside", "button", "select", "textarea",
 }
 DROPPED_ROLES = {"navigation", "banner", "contentinfo", "complementary", "search", "dialog"}
+# An inline style that hides an element. Readers never see its text, so it can only mislead the agent.
+HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!important\s*)?(?:;|$)", re.I)
 HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 BLOCKS = {
     "address", "article", "blockquote", "details", "div", "dl", "dd", "dt", "fieldset", "figcaption", "figure", "form", "header", "hr",
@@ -66,7 +68,7 @@ def inline(text):
 def shown(node):
     """Whether a reader sees the node: an element that isn't hidden or dropped."""
     return (isinstance(node.tag, str) and node.tag not in DROPPED and node.get("role") not in DROPPED_ROLES
-            and node.get("hidden") is None and node.get("aria-hidden") != "true")
+            and node.get("hidden") is None and node.get("aria-hidden") != "true" and not HIDDEN_STYLE.search(node.get("style") or ""))
 
 
 def render(node, base, out):
@@ -276,11 +278,15 @@ def load(session, deadline, method, address, data=None, headers=None):
         kind = response.headers.get("content-type", "text/html").split(";")[0].strip().lower()
         if not (kind.startswith("text/") or kind.endswith(("json", "xml", "javascript"))):
             raise Unreadable(f"not a text page: {kind}")
-        body = b""
+        body = bytearray()
+        truncated = False
         for chunk in response.iter_content():
-            body += chunk
-            if len(body) >= MAX_BYTES:
+            room = MAX_BYTES - len(body)
+            body.extend(chunk[:room])
+            if len(chunk) > room:
+                truncated = True
                 break
+        body = bytes(body)
         check_blocked(response.status_code, body)
     except Unreadable:
         raise
@@ -288,7 +294,7 @@ def load(session, deadline, method, address, data=None, headers=None):
         raise Unreadable(f"could not load the page: {str(error).split('. See ')[0]}")
     finally:
         response.close()
-    return address, kind, charset_of(response, body), body
+    return address, kind, charset_of(response, body), body, truncated
 
 
 def run_scripts(address, html):
@@ -323,20 +329,33 @@ def fetch_in(session, address, deadline):
     request = ("GET", address)
     shown = None
     for sent_on in range(ROUNDS + 1):
-        url, kind, charset, body = load(session, deadline, *request)
+        url, kind, charset, body, truncated = load(session, deadline, *request)
+        page = {"url": shown or url, "title": ""}
+        # The page goes on past MAX_BYTES, so the agent is told that the end is missing.
+        if truncated:
+            page["truncated"] = True
         if kind not in ("text/html", "application/xhtml+xml") or not body.strip():
-            return {"url": shown or url, "title": "", "text": body.decode(charset or "utf-8", errors="replace")}, False
-        title, text = page_text(body, url, charset)
+            page["text"] = body.decode(charset or "utf-8", errors="replace")
+            return page, False
+        try:
+            title, text = page_text(body, url, charset)
+        except lxml.etree.ParserError:
+            # A cut-off page may end before its first element.
+            if not truncated:
+                raise
+            title, text = "", ""
         scripted = b"<script" in body.lower()
-        if text or sent_on == ROUNDS or not scripted:
+        # A cut-off page is a real page: a bot check is far smaller than MAX_BYTES.
+        if text or truncated or sent_on == ROUNDS or not scripted:
             break
         request = challenge(session, url, body.decode(charset or "utf-8", errors="replace"))
         if request is None:
             break
         # Report the requested URL, not the bot check's.
         shown = shown or url
-    sparse = scripted and len(text) < SPARSE and links(body) < SPARSE_LINKS
-    return {"url": shown or url, "title": title, "text": text}, sparse
+    sparse = not truncated and scripted and len(text) < SPARSE and links(body) < SPARSE_LINKS
+    page.update(title=title, text=text)
+    return page, sparse
 
 
 # MARK: Fallbacks
