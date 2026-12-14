@@ -2,14 +2,16 @@
 
 read() is what the fetch tool calls. Before fetching, it reads Stack Exchange questions through the
 Stack Exchange API, and an arXiv PDF from arXiv's HTML version. When a fetch is refused and the page
-is a paper with a DOI, it reads the full text from Europe PMC or a free copy that OpenAlex lists, or
-else returns the paper's record and abstract. Every request still goes through fetch.load, so the
-same public-address checks apply.
+is a paper with a DOI, it reads the full text from Europe PMC or a free copy that OpenAlex lists.
+Then, for any refused page, it reads a stored copy: from Exa when EXA_API_KEY is set, or from the
+Internet Archive. A paper with none of these gets its record and abstract. Every request still goes
+through fetch.load, so the same public-address checks apply.
 
-Optional environment variables: OPENALEX_API_KEY, STACKEXCHANGE_KEY.
+Optional environment variables: EXA_API_KEY, OPENALEX_API_KEY, STACKEXCHANGE_KEY.
 """
 
 import difflib
+import datetime
 import json
 import os
 import re
@@ -30,6 +32,7 @@ PAPER_SECONDS = 75
 # APIs refuse requests that don't say what they come from.
 AGENT = "sharp-search (+https://github.com/Vchandrapati/sharp-search)"
 COPIES = 3
+STORED_SECONDS = 30
 # Less text than this from a free copy is a landing page, not the paper.
 FULL_TEXT = 3000
 MAX_AUTHORS = 10
@@ -59,6 +62,16 @@ def read(address):
             raise
         refusal = error
     page = paper(address, refusal)
+    if page and not page.get("record"):
+        return page
+    # A stored copy of the whole page beats a paper's record.
+    for stored in (exa, wayback):
+        try:
+            copy = stored(address, refusal)
+        except fetch.Unreadable:
+            copy = None
+        if copy:
+            return copy
     if page:
         return page
     raise refusal
@@ -154,6 +167,44 @@ def arxiv_html(address):
     return {**page, "note": f"Read arXiv's HTML version of {address}"}
 
 
+# MARK: Stored copies
+
+
+def exa(address, refusal):
+    """Exa's copy of the page, when EXA_API_KEY is set. Exa crawls ahead, so it often holds pages that refuse fetches."""
+    key = os.environ.get("EXA_API_KEY")
+    if not key:
+        return None
+    deadline = time.monotonic() + STORED_SECONDS
+    body = json.dumps({"urls": [address], "text": True})
+    with requests.Session(headers={"user-agent": AGENT}) as session:
+        answer = fetch.load(session, deadline, "POST", "https://api.exa.ai/contents", body, {"content-type": "application/json", "x-api-key": key})[3]
+    try:
+        found = (json.loads(answer).get("results") or [None])[0]
+    except (ValueError, AttributeError):
+        return None
+    if not found or not (found.get("text") or "").strip():
+        return None
+    return {"url": found.get("url") or address, "title": found.get("title") or "", "text": found["text"].strip(),
+            "note": f"{address} refused the request ({refusal}), so this is Exa's stored copy. It may be out of date."}
+
+
+def wayback(address, refusal):
+    """The Internet Archive's most recent copy of the page. It can be months or years old, so the note gives its date."""
+    deadline = time.monotonic() + STORED_SECONDS
+    found = get_json(f"https://archive.org/wayback/available?url={quote(address, safe='')}", deadline)
+    closest = ((found or {}).get("archived_snapshots") or {}).get("closest") or {}
+    stamp = str(closest.get("timestamp") or "")
+    if not closest.get("available") or str(closest.get("status")) != "200" or not re.fullmatch(r"\d{14}", stamp):
+        return None
+    # id_ asks for the page as it was saved, without the Archive's toolbar and rewritten links.
+    page = fetch.fetch(f"https://web.archive.org/web/{stamp}id_/{address}", timeout=max(5, deadline - time.monotonic()))
+    if not page["text"].strip():
+        return None
+    saved = datetime.datetime.strptime(stamp, "%Y%m%d%H%M%S").strftime("%d %B %Y")
+    return {**page, "url": address, "note": f"{address} refused the request ({refusal}), so this is the Internet Archive's copy from {saved}. The page may have changed since."}
+
+
 # MARK: Papers
 
 
@@ -190,9 +241,11 @@ def paper(address, refusal):
                 continue
             if len(page["text"]) >= FULL_TEXT:
                 return {**page, "note": f"{why}, so this is a free copy from {page['url']}, listed by OpenAlex. It may be a preprint or another version."}
-        return {"url": address, "title": work.get("title") or "", "text": record(work, epmc), "note": f"{why}, so this is the paper's record from OpenAlex"}
+        return {"url": address, "title": work.get("title") or "", "text": record(work, epmc), "record": True,
+                "note": f"{why}, so this is the paper's record from OpenAlex"}
     if epmc:
-        return {"url": address, "title": epmc.get("title") or "", "text": epmc_record(epmc), "note": f"{why}, so this is the paper's record from Europe PMC"}
+        return {"url": address, "title": epmc.get("title") or "", "text": epmc_record(epmc), "record": True,
+                "note": f"{why}, so this is the paper's record from Europe PMC"}
     return None
 
 
