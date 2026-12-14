@@ -39,8 +39,16 @@ CATEGORIES = ("general", "news", "science", "it")
 LANGUAGE = re.compile(r"all|auto|[a-z]{2,3}(-[A-Za-z]{2})?")
 MAX_PAGE = 10
 SCIENCE_SECONDS = 10
-# Concurrent tool calls. SearXNG idles at about 140 MB, and a fetch uses up to 75 MB.
-WORK = threading.BoundedSemaphore(4)
+# Concurrent tool calls. SearXNG idles at about 140 MB, and a fetch uses up to 75 MB. A container that
+# several sessions share may want more: set SHARP_SEARCH_WORKERS.
+def workers():
+    try:
+        return max(1, min(int(os.environ.get("SHARP_SEARCH_WORKERS") or 4), 32))
+    except ValueError:
+        return 4
+
+
+WORK = threading.BoundedSemaphore(workers())
 MAX_BODY = 1 << 20
 
 TOOLS = [
@@ -312,7 +320,7 @@ def serve_stdio(out):
                 out.flush()
 
     # At EOF, in-flight calls still finish.
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=2 * workers()) as pool:
         for line in sys.stdin.buffer:
             if line.strip():
                 pool.submit(reply, line)

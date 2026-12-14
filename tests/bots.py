@@ -3,12 +3,17 @@
 Fetches pages from sites that use known bot-detection systems, then prints the ones that failed
 and a score. A page passes if its text has a phrase from the page's own content, which a block page
 doesn't have. Sites also judge the IP address, so the score differs between networks and runs.
+
+Then reads pages that need another way than a fetch (PDFs, papers behind refusing publishers,
+Stack Exchange, API docs) through sources.read, the way the fetch tool does, and scores them
+separately, so the bot-detection score stays comparable with earlier runs.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 import fetch
+import sources
 
 WORKERS = 5
 MAX_REASON = 76
@@ -99,10 +104,34 @@ SITES = {
 }
 
 
-def failure(url, phrase):
+# (URL, phrase from the content), for pages read another way than a plain fetch.
+OTHER_WAYS = {
+    "PDF": [
+        ("https://arxiv.org/pdf/1706.03762", "attention"),
+        ("https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf", "Dummy PDF"),
+    ],
+    "Papers": [
+        ("https://papers.ssrn.com/sol3/papers.cfm?abstract_id=4850039", "financial advice"),
+        ("https://www.sciencedirect.com/science/article/pii/S0169023X25000758", "Storey"),
+        ("https://www.researchgate.net/publication/375695004_Large_Language_Models_in_Finance_A_Survey", "finance"),
+        ("https://www.biorxiv.org/content/10.64898/2026.09.15.751661v1", "drought"),
+        ("https://onlinelibrary.wiley.com/doi/10.1111/jofi.13368", "hedge fund"),
+    ],
+    "Sites' APIs": [
+        ("https://stackoverflow.com/questions/231767/what-does-the-yield-keyword-do-in-python", "generator"),
+        ("https://superuser.com/questions/1/what-are-the-best-tools-to-browse-the-internet", "disk"),
+    ],
+    "API docs": [
+        ("https://developer.simprogroup.com/apidoc/?page=c9a28e7f0dbc3ed20a161351c4f29a7b", "Create a new quote"),
+        ("https://petstore3.swagger.io/", "findByStatus"),
+    ],
+}
+
+
+def failure(url, phrase, read=fetch.fetch):
     """Why the fetch failed, or None if the page's text has the phrase."""
     try:
-        text = fetch.fetch(url)["text"]
+        text = read(url)["text"]
     except Exception as error:
         return (str(error) or repr(error)).removeprefix("could not load the page: ")
     if phrase.lower() in text.lower():
@@ -111,12 +140,18 @@ def failure(url, phrase):
 
 
 def main():
-    total = sum(len(sites) for sites in SITES.values())
-    widest = max(len(sites) for sites in SITES.values())
+    score(SITES, f"Fetching {sum(len(sites) for sites in SITES.values())} pages behind bot detection", fetch.fetch)
+    print()
+    score(OTHER_WAYS, f"Reading {sum(len(sites) for sites in OTHER_WAYS.values())} pages another way", sources.read)
+
+
+def score(groups, heading, read):
+    total = sum(len(sites) for sites in groups.values())
+    widest = max(len(sites) for sites in groups.values())
     failed = []
-    print(f"Fetching {total} pages behind bot detection\n")
+    print(f"{heading}\n")
     with ThreadPoolExecutor(WORKERS) as pool:
-        fetches = {system: [(url, pool.submit(failure, url, phrase)) for url, phrase in sites] for system, sites in SITES.items()}
+        fetches = {system: [(url, pool.submit(failure, url, phrase, read)) for url, phrase in sites] for system, sites in groups.items()}
         for system, sites in fetches.items():
             print(f"  {system:<12}", end="", flush=True)
             passed = 0

@@ -39,6 +39,10 @@ CHALLENGE_SECONDS = 10
 # RLIMIT_DATA for challenge.mjs. It reserves about 370 MB at start, so this leaves it about 400 MB.
 CHALLENGE_KB = 768 << 10
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# A site's other IPs are tried when the first doesn't answer within CONNECT_MS.
+MAX_IPS = 3
+CONNECT_MS = 5000
+NO_CONNECTION = re.compile(r"curl: \((7|28)\)|Failed to connect|Connection refused|Connection timed out|Could not connect", re.I)
 # PDFs are read by pdftext.py, with a larger download limit than pages: papers often run to several MB.
 PDF_READER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdftext.py")
 PDF_KINDS = {"application/pdf", "application/x-pdf"}
@@ -289,7 +293,10 @@ def page_text(body, base, charset):
     if len(mains) == 1:
         main = text_of(mains, base)
         if len(main) * 2 > len(text):
-            text = main
+            # Pages often put their main heading just before <main>.
+            heading = next((node for node in document.iter("h1") if shown(node) and mains[0] not in node.iterancestors()), None)
+            heading = inline(heading.text_content()).strip() if heading is not None else ""
+            text = f"# {heading}\n\n{main}" if heading and heading not in main else main
     return inline(title).strip(), text
 
 
@@ -324,8 +331,9 @@ def public(ip):
     return ip.is_global and not ip.is_multicast
 
 
-def pin(session, address):
-    """Pin the session's next request to a checked IP, so that curl never does its own DNS lookup."""
+def addresses(address):
+    """The port, and the IPs to connect to: the preferred one, then other public ones in case it doesn't answer.
+    Raises Unreadable when the preferred IP isn't public."""
     try:
         parts = urlsplit(address)
         port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -337,10 +345,15 @@ def pin(session, address):
         found = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError):
         raise Unreadable(f"could not resolve {parts.hostname}")
-    # Containers often have no IPv6 route.
-    ip = min((info[4][0] for info in found), key=lambda ip: ":" in ip)
-    if not public(ip):
+    # Containers often have no IPv6 route, so IPv4 comes first.
+    ips = sorted(dict.fromkeys(info[4][0] for info in found), key=lambda ip: ":" in ip)
+    if not ips or not public(ips[0]):
         raise Unreadable(f"{parts.hostname} is not a public address")
+    return port, [ips[0]] + [ip for ip in ips[1:] if public(ip)][:MAX_IPS - 1]
+
+
+def pin(session, ip, port):
+    """Pin the session's next request to a checked IP, so that curl never does its own DNS lookup."""
     # curl_cffi doesn't build the curl_slist that CONNECT_TO takes.
     pinned = lib.curl_slist_append(ffi.NULL, f"::{f'[{ip}]' if ':' in ip else ip}:{port}".encode())
     session.curl_options = {CurlOpt.CONNECT_TO: ffi.gc(pinned, lib.curl_slist_free_all)}
@@ -349,14 +362,22 @@ def pin(session, address):
 def load(session, deadline, method, address, data=None, headers=None, limit=None):
     """Redirects are followed here, not by curl, so that each target is checked. `limit` overrides MAX_BYTES for a text body."""
     for _ in range(MAX_REDIRECTS + 1):
-        pin(session, address)
-        # The timeout argument only limits connecting and stalling, so a slow steady response
-        # would never time out. 0 would mean no limit.
-        session.curl_options[CurlOpt.TIMEOUT_MS] = max(1, int((deadline - time.monotonic()) * 1000))
-        try:
-            response = session.request(method, address, data=data, headers=headers, timeout=20, allow_redirects=False, stream=True)
-        except Exception as error:
-            raise Unreadable(f"could not load the page: {str(error).split('. See ')[0]}")
+        port, ips = addresses(address)
+        for attempt, ip in enumerate(ips):
+            pin(session, ip, port)
+            # The timeout argument only limits connecting and stalling, so a slow steady response
+            # would never time out. 0 would mean no limit.
+            session.curl_options[CurlOpt.TIMEOUT_MS] = max(1, int((deadline - time.monotonic()) * 1000))
+            if len(ips) > 1:
+                session.curl_options[CurlOpt.CONNECTTIMEOUT_MS] = CONNECT_MS
+            try:
+                response = session.request(method, address, data=data, headers=headers, timeout=20, allow_redirects=False, stream=True)
+                break
+            except Exception as error:
+                # An IP that doesn't answer: another of the site's IPs may.
+                if attempt + 1 < len(ips) and NO_CONNECTION.search(str(error)) and deadline - time.monotonic() > 1:
+                    continue
+                raise Unreadable(f"could not load the page: {str(error).split('. See ')[0]}")
         location = response.headers.get("location")
         if response.status_code not in (301, 302, 303, 307, 308) or not location:
             break

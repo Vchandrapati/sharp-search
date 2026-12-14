@@ -17,8 +17,20 @@ This is a fork of [Belluxx/sharp-search](https://github.com/Belluxx/sharp-search
   cut off at 2 MB says so
 - Its own image, `ghcr.io/vchandrapati/sharp-search-mcp`, with pinned versions in the install
   commands, and a shared container setup
+- PDFs are read as text
+- Pages that refuse the fetch are read another way: papers from free copies or their record,
+  Stack Exchange through its API, and any page from a stored copy (see
+  [Reading pages another way](#reading-pages-another-way))
+- API docs built by Redoc, Swagger UI and similar are read from their OpenAPI spec
+- Search options for category, time range, language and page, and a chunk size for fetch
+- Cleaner Markdown: inline code, numbered and nested lists, table headers, image alt text, LaTeX
+  math, and repeated blocks dropped
 
 ## Comparison
+
+These are the upstream author's measurements, made with an earlier version of sharp-search, and not
+re-run for this fork. Results depend on the network: on one run from a home connection in Australia
+(December 2026), this fork's `tests/bots.py` fetched 38 of its 61 pages, the same as version 1.3.0.
 
 <picture>
   <source media="(max-width: 767px)" srcset="docs/bench-stacked.svg">
@@ -101,6 +113,59 @@ expose it to your network.
 - **search** asks a SearXNG instance inside the container, which queries several search engines at once and merges their results
 - **fetch** requests the page with Safari's TLS fingerprint and returns it as Markdown
 - **Bot checks**: challenge scripts run offline in happy-dom, sandboxed
+
+## Tool options
+
+search:
+
+- `category`: `general` (default), `news`, `science` (papers, from arXiv, PubMed, OpenAlex,
+  Semantic Scholar, Crossref and others) or `it`
+- `time_range`: `day`, `week`, `month` or `year`
+- `language`: a code such as `en` or `de-DE`
+- `page`: a later page of results
+
+fetch:
+
+- `max_chars`: characters per chunk, from 1,000 to 40,000 (default)
+- A long page is read in chunks: pass the `offset` and `snapshot` given at the end of a chunk to
+  get the next one.
+
+## Reading pages another way
+
+Some pages are read better another way than a fetch, and some refuse fetches. A note before the
+page says when it was read another way.
+
+- **PDFs** are turned into text, with a `[Page N]` line before each page. Up to 20 MB, and the
+  first 500 pages.
+- **arXiv PDFs** are read from arXiv's HTML version when there is one, which keeps tables and math.
+- **Stack Exchange questions** (Stack Overflow, Super User and the others) are read through the
+  Stack Exchange API: the question, then the accepted answer and the others by score.
+- **Papers whose page refuses the fetch** (publishers, SSRN, bioRxiv, ResearchGate): the DOI is
+  found from the address, or from Crossref. Then the full text comes from Europe PMC or a free copy
+  that OpenAlex lists, such as a preprint or a repository's copy. Failing that, a stored copy of the
+  page, or else the paper's record: authors, venue, abstract and links to free copies.
+- **Any page that refuses the fetch** is read from a stored copy: Exa's, when `EXA_API_KEY` is
+  set, or else the Internet Archive's most recent one, with its date.
+- **API docs** built by Redoc, Swagger UI, RapiDoc, Stoplight Elements or Scalar load their content
+  from an OpenAPI or Swagger spec. fetch reads the spec and lists the endpoints. Append
+  `#METHOD /path` to the page's URL, such as `#GET /pets/{id}`, for one endpoint's parameters,
+  request body and responses. A spec fetched directly is shown the same way.
+
+These ways send the page's URL, or a paper's DOI, to other services: the Stack Exchange API,
+Crossref, OpenAlex, Europe PMC, the Internet Archive, and Exa when its key is set.
+
+### Settings
+
+Environment variables, all optional:
+
+| Variable | Effect |
+|---|---|
+| `EXA_API_KEY` | Read refused pages from Exa's stored copies (paid, by Exa) |
+| `OPENALEX_API_KEY` | OpenAlex's own daily budget, instead of the one shared by everyone on your IP |
+| `STACKEXCHANGE_KEY` | A higher Stack Exchange API quota than 300 requests a day |
+| `SHARP_SEARCH_WORKERS` | Tool calls at once (default 4, at most 32); more for a shared container |
+
+Pass them with `-e`, for example `docker run -i --rm -e OPENALEX_API_KEY=... <image>`.
 
 ## Blocked pages
 

@@ -62,6 +62,11 @@ class Protocol(unittest.TestCase):
         self.assertEqual(server.answer_line(b"{")["error"]["code"], -32700)
         self.assertEqual(server.answer_line(b"[]")["error"]["code"], -32600)
 
+    def test_workers(self):
+        for value, expected in [(None, 4), ("8", 8), ("0", 1), ("500", 32), ("many", 4)]:
+            with mock.patch.dict(server.os.environ, {} if value is None else {"SHARP_SEARCH_WORKERS": value}, clear=True):
+                self.assertEqual(server.workers(), expected, value)
+
     def test_tools(self):
         tools = server.answer({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
         self.assertEqual([tool["name"] for tool in tools], ["search", "fetch"])
@@ -274,6 +279,12 @@ class Markdown(unittest.TestCase):
     def test_repeated_blocks_are_dropped(self):
         body = b"<html><body><p>Log in</p><p>Log in</p><p>Post</p><p>Log in</p></body></html>"
         self.assertEqual(fetch.page_text(body, "https://site.test/", "utf-8")[1], "Log in\n\nPost\n\nLog in")
+
+    def test_main_keeps_the_heading_before_it(self):
+        body = b"<html><body><nav>Menu</nav><h1>Men's Shoes</h1><p>Filter</p><main><p>Air Force 1</p><p>" + b"shoe " * 50 + b"</p></main></body></html>"
+        self.assertTrue(fetch.page_text(body, "https://site.test/", "utf-8")[1].startswith("# Men's Shoes\n\nAir Force 1"))
+        body = b"<html><body><main><h1>Inside</h1><p>" + b"text " * 50 + b"</p></main><footer>x</footer></body></html>"
+        self.assertTrue(fetch.page_text(body, "https://site.test/", "utf-8")[1].startswith("# Inside\n\ntext"), "no second copy of a heading inside main")
 
     def test_form_content_is_kept(self):
         # Some sites wrap the whole page in a form.
@@ -731,6 +742,16 @@ class Fetching(unittest.TestCase):
 
         with mock.patch.object(fetch.socket, "getaddrinfo", getaddrinfo):
             self.assertEqual(fetch.fetch(f"http://site.test:{self.site.server_port}/page")["text"], "Arrived")
+
+    def test_other_ips_are_tried_when_the_first_does_not_answer(self):
+        def getaddrinfo(host, port, **options):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ("127.0.0.2", "127.0.0.1")] if host == "site.test" else []
+
+        address = f"http://site.test:{self.site.server_port}/page"
+        with mock.patch.object(fetch.socket, "getaddrinfo", getaddrinfo), mock.patch.object(fetch, "public", lambda ip: ip.startswith("127.")):
+            self.assertEqual(fetch.fetch(address)["text"], "Arrived")
+        with mock.patch.object(fetch.socket, "getaddrinfo", getaddrinfo), self.assertRaisesRegex(fetch.Unreadable, "site.test is not a public address"):
+            fetch.fetch(address)
 
     def test_bot_check(self):
         self.assertEqual(fetch.fetch(self.base + "/checked"), {"url": self.base + "/checked", "title": "", "text": "Welcome"})

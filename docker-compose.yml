@@ -7,6 +7,13 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped
+    environment:
+      # Several sessions share this container.
+      SHARP_SEARCH_WORKERS: "8"
+      # Optional keys, see the README's Settings.
+      # EXA_API_KEY: ""
+      # OPENALEX_API_KEY: ""
+      # STACKEXCHANGE_KEY: ""
     read_only: true
     tmpfs:
       - /tmp
