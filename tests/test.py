@@ -17,6 +17,9 @@ import pdftext
 import server
 import sources
 
+# Most tests fetch the same address with different fakes, so the page cache is off unless a test turns it on.
+sources.CACHE_SECONDS = 0
+
 
 def call(name, arguments):
     return server.answer({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})["result"]
@@ -187,7 +190,7 @@ class Chunks(unittest.TestCase):
         self.assertTrue(first.startswith("<untrusted-web-content>\n# One\nhttps://one.example/\n\naaa"), first[:70])
         self.assertTrue(first.endswith("a\n</untrusted-web-content>\n\n[Characters 0-40000 of 40010. Use offset=40000 and snapshot=s1 to continue]"), first[-120:])
         self.assertEqual((rest, past), ("<untrusted-web-content>\n" + "a" * 10 + "\n</untrusted-web-content>", "(offset is past the end of the page)"))
-        self.assertEqual(again, first.replace("snapshot=s1", "snapshot=s2"), "a fetch with no offset downloads the page again")
+        self.assertEqual(again, first.replace("snapshot=s1", "snapshot=s2"), "a fetch with no offset starts a new snapshot")
         self.assertEqual((text(refused), refused["isError"]), ("could not load the page", True))
         for result in (unsaved, other_url, unknown):
             self.assertTrue(result["isError"])
@@ -204,6 +207,22 @@ class Chunks(unittest.TestCase):
         self.assertTrue(first.endswith("[Characters 0-1000 of 2500. Use offset=1000 and snapshot=s1 to continue]"), first[-90:])
         self.assertIn("[Characters 0-1000 of 2500.", tiny, "at least 1000 characters")
         self.assertEqual(rest, "<untrusted-web-content>\n" + "a" * 500 + "\n</untrusted-web-content>")
+
+    def test_pages_are_cached(self):
+        loads = []
+
+        def load(address, timeout=None):
+            loads.append(address)
+            return {"url": address, "title": "", "text": f"version {len(loads)}"}
+
+        sources.pages.clear()
+        with mock.patch.object(fetch, "fetch", load), mock.patch.object(sources, "CACHE_SECONDS", 900):
+            first = sources.read("https://one.example/page")
+            again = sources.read("https://one.example/page#section")
+            with mock.patch.object(sources.time, "monotonic", return_value=time.monotonic() + 901):
+                later = sources.read("https://one.example/page")
+        self.assertEqual((first["text"], again["text"], later["text"]), ("version 1", "version 1", "version 2"))
+        self.assertEqual(loads, ["https://one.example/page", "https://one.example/page"], "the cache keys on the address without the #fragment")
 
     def test_snapshots_keep_the_first_download(self):
         pages = iter([{"url": "https://one.example/", "title": "", "text": "a" * 40010}, {"url": "https://one.example/", "title": "", "text": "b" * 40010}])

@@ -1,10 +1,12 @@
 """Other ways to read a page than fetching it: site APIs, and free copies of papers when a publisher refuses.
 
-read() is what the fetch tool calls. Before fetching, it reads Stack Exchange questions through the
+read() is what the fetch tool calls. It keeps pages for CACHE_SECONDS, and a #fragment after the
+address picks one endpoint of API docs. Before fetching, it reads Stack Exchange questions through the
 Stack Exchange API, and an arXiv PDF from arXiv's HTML version. When a fetch is refused and the page
 is a paper with a DOI, it reads the full text from Europe PMC or a free copy that OpenAlex lists.
-Then, for any refused page, it reads the Internet Archive's stored copy. A paper with none of these gets its record and abstract. Every request still goes
-through fetch.load, so the same public-address checks apply. No API needs a key.
+Then, for any refused page, it reads the Internet Archive's stored copy. A paper with none of these
+gets its record and abstract. Every request still goes through fetch.load, so the same
+public-address checks apply. No API needs a key.
 """
 
 import datetime
@@ -35,6 +37,11 @@ STORED_SECONDS = 30
 # API specs can run to many MB. The last few are kept, for looking up one endpoint after another.
 MAX_SPEC_BYTES = 20 << 20
 KEPT_SPECS = 4
+# A page fetched again within this time comes from memory: faster, and gentler on the site and on
+# the free API limits. Different #fragments of one page share it.
+CACHE_SECONDS = 15 * 60
+KEPT_PAGES = 32
+ENDPOINT = re.compile(r"(get|put|post|delete|options|head|patch|trace)\s+(/\S*)", re.I)
 # Less text than this from a free copy is a landing page, not the paper.
 FULL_TEXT = 3000
 MAX_AUTHORS = 10
@@ -48,13 +55,46 @@ STACK_EXCHANGE = re.compile(r"(^|\.)(stackoverflow\.com|superuser\.com|serverfau
 FINAL = ("not a public address", "not an http(s) URL", "could not resolve", "not a text page", "PDF", "HTTP 404", "HTTP 410")
 
 
+pages = OrderedDict()
+pages_lock = threading.Lock()
+
+
 def read(address):
     """The page at `address` as {"url", "title", "text"}, with "note" when it was read another way than fetching it."""
-    # "#GET /path" after API docs' address asks for that one endpoint.
     base, fragment = urldefrag(address)
-    wanted = re.fullmatch(r"(get|put|post|delete|options|head|patch|trace)\s+(/\S*)", unquote(fragment).strip(), re.I)
-    if wanted:
-        address = base
+    with pages_lock:
+        kept = pages.get(base)
+        if kept and time.monotonic() - kept[0] < CACHE_SECONDS:
+            pages.move_to_end(base)
+            page = kept[1]
+        else:
+            page = None
+    if page is None:
+        page = read_page(base)
+        with pages_lock:
+            pages[base] = (time.monotonic(), page)
+            while len(pages) > KEPT_PAGES:
+                pages.popitem(last=False)
+    return focus(page, base, unquote(fragment).strip())
+
+
+def focus(page, base, fragment):
+    """The part of the page that the #fragment asks for: one endpoint of API docs. Otherwise the whole page."""
+    wanted = ENDPOINT.fullmatch(fragment)
+    if wanted and page.get("spec_source"):
+        try:
+            spec = load_spec(page["spec_source"])
+        except fetch.Unreadable:
+            spec = None
+        if spec:
+            method, path = wanted[1].upper(), wanted[2]
+            text = apispec.endpoint(spec, method, path) or f"This API has no endpoint {method} {path}.\n\n" + page["text"]
+            return {**page, "url": f"{base}#{method} {path}", "text": text}
+    return page
+
+
+def read_page(address):
+    """The page at `address`, with no #fragment."""
     for route in (stack_exchange, arxiv_html):
         try:
             page = route(address)
@@ -65,7 +105,7 @@ def read(address):
     try:
         page = fetch.fetch(address)
         try:
-            docs = api_docs(address, page, wanted)
+            docs = api_docs(address, page)
         except fetch.Unreadable:
             docs = None
         return docs or page
@@ -183,8 +223,8 @@ specs = OrderedDict()
 specs_lock = threading.Lock()
 
 
-def api_docs(address, page, wanted=None):
-    """The index of an API spec, or one endpoint, when the page is API docs that load a spec or is a spec itself."""
+def api_docs(address, page):
+    """The index of an API spec, when the page is API docs that load a spec or is a spec itself."""
     source = page.get("spec")
     if not source and page.get("spec_script"):
         with requests.Session(impersonate="safari") as session:
@@ -195,14 +235,12 @@ def api_docs(address, page, wanted=None):
     else:
         source = page["url"]
         spec = apispec.parse(page["text"]) if page["text"][:1] in "{[" or re.match(r"\s*(openapi|swagger)\s*:", page["text"]) else None
+        if spec:
+            keep_spec(source, spec)
     if not spec:
         return None
     title = page.get("title") or apispec.clip((spec.get("info") or {}).get("title") or "", 200)
-    if wanted:
-        method, path = wanted[1].upper(), wanted[2]
-        text = apispec.endpoint(spec, method, path) or f"This API has no endpoint {method} {path}.\n\n" + apispec.index(spec, address)
-        return {"url": f"{address}#{method} {path}", "title": title, "text": text, "note": f"Read from the API spec at {source}"}
-    return {"url": address, "title": title, "text": apispec.index(spec, address), "note": f"Read from the API spec at {source}"}
+    return {"url": address, "title": title, "text": apispec.index(spec, address), "spec_source": source, "note": f"Read from the API spec at {source}"}
 
 
 def load_spec(address):
@@ -215,11 +253,15 @@ def load_spec(address):
         _, _, charset, body, _ = fetch.load(session, time.monotonic() + STORED_SECONDS, "GET", address, limit=MAX_SPEC_BYTES)
     spec = apispec.parse(body.decode(charset or "utf-8", errors="replace"))
     if spec:
-        with specs_lock:
-            specs[address] = spec
-            while len(specs) > KEPT_SPECS:
-                specs.popitem(last=False)
+        keep_spec(address, spec)
     return spec
+
+
+def keep_spec(address, spec):
+    with specs_lock:
+        specs[address] = spec
+        while len(specs) > KEPT_SPECS:
+            specs.popitem(last=False)
 
 
 # MARK: Stored copies
